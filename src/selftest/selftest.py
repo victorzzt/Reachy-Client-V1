@@ -1,331 +1,346 @@
 #!/usr/bin/env python3
-"""API, camera, gentle motion, and emotion/audio checks for Reachy Mini."""
+"""运行 Reachy Mini 的分阶段 API、相机、语音、动作和 Wi-Fi 自检。
+
+Run Reachy Mini's staged API, camera, voice, motion, and Wi-Fi self-tests.
+"""
 
 from __future__ import annotations
 
+import importlib.util
+import copy
 import json
-import math
 import os
+import signal
 import sys
 import tempfile
-import time
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from types import ModuleType
 
+from selftest_common import DAEMON_URL
 
-DAEMON_URL = os.environ.get("REACHY_DAEMON_URL", "http://127.0.0.1:8000").rstrip("/")
+SELFTEST_DIR = Path(__file__).resolve().parent
 REPORT_PATH = Path(
     os.environ.get(
         "REACHY_SELFTEST_REPORT",
         "/home/pollen/apps/logs/selftest-last.json",
     )
 ).expanduser()
-REQUEST_TIMEOUT_SECONDS = 5
-CAMERA_TIMEOUT_SECONDS = 10
-EMOTIONS_DATASET = "pollen-robotics/reachy-mini-emotions-library"
-EMOTION_NAMES = ("cheerful1", "loving1", "laughing1")
-
-READ_ONLY_ENDPOINTS = (
-    ("daemon_status", "/api/daemon/status", True),
-    ("motor_status", "/api/motors/status", True),
-    ("camera_specs", "/api/camera/specs", True),
-    ("media_status", "/api/media/status", True),
-    ("full_state", "/api/state/full", True),
-    ("imu", "/api/state/imu", True),
-    ("head_pose", "/api/state/present_head_pose", True),
-    ("body_yaw", "/api/state/present_body_yaw", True),
-    ("antenna_positions", "/api/state/present_antenna_joint_positions", True),
-    ("kinematics_info", "/api/kinematics/info", True),
-    ("app_status", "/api/apps/current-app-status", False),
-    ("app_lock_status", "/api/daemon/robot-app-lock-status", False),
-    ("doa", "/api/state/doa", False),
-    ("speaker_volume", "/api/volume/current", False),
-    ("microphone_volume", "/api/volume/microphone/current", False),
-    ("wifi_status", "/wifi/status", False),
-    ("nfc_status", "/api/nfc/status", False),
-)
+_TESTITEMS: dict[str, ModuleType] = {}
+_ACTIVE_POSE_STATE: dict | None = None
+_ACTIVE_RUN: dict | None = None
+_POSE_CLEANUP_COMPLETE = False
+_REPORT_WRITTEN = False
 
 
-def get_json(path: str) -> tuple[int, object]:
-    """从 Reachy daemon 读取一个 JSON API 端点。
+def _handle_termination(signum: int, frame: object) -> None:
+    """把 systemd 的 SIGTERM 转成会经过主流程 finally 的正常 Python 退出。
 
-    Read one JSON API endpoint from the Reachy daemon.
+    Convert systemd's SIGTERM into a Python exit that runs the main flow's ``finally``.
     """
-    request = Request(
-        f"{DAEMON_URL}{path}",
-        headers={"Accept": "application/json"},
-        method="GET",
-    )
-    with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
-        body = response.read()
-        if not body:
-            return response.status, None
-        return response.status, json.loads(body)
+    raise SystemExit(128 + signum)
 
 
-def announce(message: str) -> None:
-    """立即输出带自检前缀的状态信息。
+def _finalize_run() -> None:
+    """在主流程的 finally 中收回头部并保存中断报告。
 
-    Print a self-test status message immediately.
+    Retract the head and write an interruption report synchronously from the runner's
+    ``finally`` block, where SDK background threads can still be started safely.
     """
-    print(f"[selftest] {message}", flush=True)
+    global _POSE_CLEANUP_COMPLETE, _REPORT_WRITTEN
+    cleanup_result = None
+    if not _POSE_CLEANUP_COMPLETE and _ACTIVE_POSE_STATE:
+        if not _ACTIVE_POSE_STATE.get("motors_may_have_changed"):
+            _POSE_CLEANUP_COMPLETE = True
+        else:
+            try:
+                cleanup_result = _cleanup_startup_pose(_ACTIVE_POSE_STATE)
+            except BaseException as exc:
+                cleanup_result = {
+                    "status": "failed",
+                    "parked_in_sleep_pose": False,
+                    "motor_mode_after": None,
+                    "errors": [f"{type(exc).__name__}: {exc}"],
+                }
+            if cleanup_result.get("status") == "passed":
+                _POSE_CLEANUP_COMPLETE = True
 
-
-def check_endpoint(name: str, path: str, required: bool) -> tuple[dict, object | None]:
-    """检查单个 API 端点，并区分必需项失败与可选项警告。
-
-    Check one API endpoint and distinguish required failures from optional warnings.
-    """
-    result = {
-        "name": name,
-        "path": path,
-        "required": required,
-        "status": "passed",
-    }
-    try:
-        http_status, body = get_json(path)
-        result["http_status"] = http_status
-        if not 200 <= http_status < 300:
-            result["status"] = "failed" if required else "warning"
-            result["detail"] = f"Unexpected HTTP status {http_status}"
-            return result, body
-        return result, body
-    except HTTPError as exc:
-        result["http_status"] = exc.code
-        result["status"] = "failed" if required else "warning"
-        result["detail"] = f"HTTP error {exc.code}"
-    except (URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
-        result["status"] = "failed" if required else "warning"
-        result["detail"] = f"{type(exc).__name__}: {exc}"
-    return result, None
-
-
-def inventory_api(specification: object) -> dict:
-    """提取 OpenAPI 文档中的 GET 端点和标签汇总。
-
-    Extract GET endpoints and a tag summary from the OpenAPI document.
-    """
-    if not isinstance(specification, dict):
-        raise ValueError("OpenAPI document is not a JSON object")
-
-    paths = specification.get("paths")
-    if not isinstance(paths, dict):
-        raise ValueError("OpenAPI document has no paths object")
-
-    get_endpoints = []
-    for path, operations in paths.items():
-        if not isinstance(operations, dict) or "get" not in operations:
-            continue
-        operation = operations["get"]
-        if not isinstance(operation, dict):
-            continue
-        get_endpoints.append(
-            {
-                "path": path,
-                "summary": operation.get("summary", ""),
-                "tags": operation.get("tags", []),
-            }
+    if cleanup_result is not None and cleanup_result.get("status") != "passed":
+        print(
+            f"[selftest] Emergency motor cleanup failed: {cleanup_result.get('errors', [])}",
+            file=sys.stderr,
+            flush=True,
         )
 
-    if not get_endpoints:
-        raise ValueError("OpenAPI document has no GET endpoints")
+    if _REPORT_WRITTEN and cleanup_result is not None:
+        try:
+            _update_completed_report(cleanup_result)
+        except Exception as exc:
+            print(
+                f"[selftest] Could not refresh the report after motor cleanup: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
 
-    tag_counts: dict[str, int] = {}
-    for endpoint in get_endpoints:
-        tags = endpoint["tags"] or ["Untagged"]
-        for tag in tags:
-            tag_counts[tag] = tag_counts.get(tag, 0) + 1
-
-    return {
-        "version": specification.get("info", {}).get("version"),
-        "get_endpoint_count": len(get_endpoints),
-        "get_endpoints": get_endpoints,
-        "get_endpoints_by_tag": dict(sorted(tag_counts.items())),
-    }
-
-
-def check_camera_frame() -> dict:
-    """连接 Reachy 媒体接口，并在超时前确认收到有效相机帧。
-
-    Connect to Reachy's media API and confirm a valid camera frame arrives before timeout.
-    """
-    from reachy_mini import ReachyMini
-
-    deadline = time.monotonic() + CAMERA_TIMEOUT_SECONDS
-    with ReachyMini(media_backend="default") as mini:
-        frame = mini.media.get_frame()
-        while frame is None and time.monotonic() < deadline:
-            time.sleep(0.25)
-            frame = mini.media.get_frame()
-
-    if frame is None:
-        raise RuntimeError("Camera did not return a frame within the timeout")
-    if not hasattr(frame, "shape") or len(frame.shape) < 2:
-        raise RuntimeError("Camera returned a frame with an unexpected format")
-
-    return {
-        "width": int(frame.shape[1]),
-        "height": int(frame.shape[0]),
-        "shape": [int(dimension) for dimension in frame.shape],
-    }
-
-
-def set_global_motor_mode_disabled() -> str:
-    """请求 daemon 禁用电机，并读取状态确认结果。
-
-    Ask the daemon to disable the motors and verify the reported state.
-    """
-    request = Request(
-        f"{DAEMON_URL}/api/motors/set_mode/disabled",
-        data=b"",
-        method="POST",
-    )
-    with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
-        if not 200 <= response.status < 300:
-            raise RuntimeError(f"Could not disable motors, HTTP {response.status}")
-
-    _, motor_status = get_json("/api/motors/status")
-    if not isinstance(motor_status, dict) or motor_status.get("mode") != "disabled":
-        raise RuntimeError("Reachy did not report motor mode disabled after cleanup")
-    return "disabled"
-
-
-def run_motion_and_emotion_demo() -> dict:
-    """安全地活动头部、身体和天线，再播放表情动作与配套音效。
-
-    Gently move the head, body, and antennas, then play expressions with their sounds.
-    """
-    from reachy_mini import ReachyMini
-    from reachy_mini.motion.recorded_move import RecordedMoves
-    from reachy_mini.utils import create_head_pose
-
-    result = {
-        "status": "failed",
-        "warmup_moves": [],
-        "expressions": [],
-        "sound_effects": [],
-        "parked_in_sleep_pose": False,
-        "motor_mode_after": None,
-        "errors": [],
-    }
-
-    try:
-        emotion_library = RecordedMoves(EMOTIONS_DATASET)
-        emotion_moves = []
-        for emotion_name in EMOTION_NAMES:
-            emotion = emotion_library.get(emotion_name)
-            if emotion.sound_path is None or not emotion.sound_path.is_file():
-                raise RuntimeError(f"Emotion {emotion_name} has no cached sound effect")
-            emotion_moves.append(emotion)
-    except Exception as exc:
-        result["errors"].append(f"Could not load emotion clips: {type(exc).__name__}: {exc}")
-        return result
-
-    motors_may_have_changed = False
-    try:
-        with ReachyMini() as mini:
-            motors_may_have_changed = True
-            motors_enabled = False
-            try:
-                announce("Starting gentle movement and expression/audio check")
-                mini.enable_motors()
-                motors_enabled = True
-                mini.wake_up()
-                result["warmup_moves"].append("wake_up")
-                announce("Robot is awake; moving head, body, and antennas")
-
-                poses = (
-                    ("look_left", -10.0, -8.0, 3.0, -4.0, 30.0, 18.0),
-                    ("look_right", 10.0, 8.0, -3.0, 4.0, 18.0, 30.0),
-                    ("center", 0.0, 0.0, 0.0, 0.0, 20.0, 20.0),
+    if not _REPORT_WRITTEN and _ACTIVE_RUN:
+        checks = _ACTIVE_RUN["checks"]
+        details = _ACTIVE_RUN["details"]
+        final_cleanup = _record_final_cleanup_result(
+            checks, details, cleanup_result
+        )
+        if _ACTIVE_POSE_STATE is not None:
+            details.setdefault("startup_pose", _ACTIVE_POSE_STATE)
+        if _ACTIVE_POSE_STATE is not None and _ACTIVE_POSE_STATE.get("status") == "pending":
+            _ACTIVE_POSE_STATE["status"] = "failed"
+            _ACTIVE_POSE_STATE.setdefault("errors", []).append(
+                "The self-test exited before the startup stage completed"
+            )
+            startup_check = next(
+                (check for check in checks if check.get("name") == "startup_pose"),
+                None,
+            )
+            if startup_check is None:
+                append_check(
+                    checks,
+                    "startup_pose",
+                    "ReachyMini.enable_motors/wake_up before API checks",
+                    True,
+                    _ACTIVE_POSE_STATE,
                 )
-                for (
-                    name,
-                    body_yaw,
-                    head_yaw,
-                    pitch,
-                    roll,
-                    left_antenna,
-                    right_antenna,
-                ) in poses:
-                    mini.goto_target(
-                        head=create_head_pose(
-                            pitch=math.radians(pitch),
-                            yaw=math.radians(head_yaw),
-                            roll=math.radians(roll),
-                            degrees=False,
-                            mm=False,
-                        ),
-                        antennas=[
-                            math.radians(left_antenna),
-                            math.radians(right_antenna),
-                        ],
-                        body_yaw=math.radians(body_yaw),
-                        duration=0.8,
-                    )
-                    result["warmup_moves"].append(name)
-                    announce(f"Completed movement: {name}")
+            else:
+                startup_check.update(_ACTIVE_POSE_STATE)
+        if not any(check.get("name") == "selftest_interrupted" for check in checks):
+            checks.append(
+                {
+                    "name": "selftest_interrupted",
+                    "path": "selftest.py shutdown handler",
+                    "required": True,
+                    "status": "failed",
+                    "errors": ["Self-test stopped before its normal report was written"],
+                }
+            )
+        report = {
+            "started_at": _ACTIVE_RUN["started_at"],
+            "daemon_url": DAEMON_URL,
+            "daemon_version": None,
+            "motor_control_mode": None,
+            "motor_control_mode_after": (final_cleanup or {}).get("motor_mode_after"),
+            "status": "failed",
+            "summary": {
+                "checks": len(checks),
+                "passed": sum(check.get("status") == "passed" for check in checks),
+                "warnings": sum(check.get("status") == "warning" for check in checks),
+                "failed_required": sum(
+                    check.get("required") and check.get("status") == "failed"
+                    for check in checks
+                ),
+            },
+            "api_inventory": _ACTIVE_RUN.get("inventory"),
+            "details": details,
+            "checks": checks,
+        }
+        try:
+            write_report(report)
+            _ACTIVE_RUN["report"] = report
+            _REPORT_WRITTEN = True
+        except Exception as exc:
+            print(f"[selftest] Could not write interrupted report: {exc}", file=sys.stderr)
 
-                for emotion_name, emotion in zip(EMOTION_NAMES, emotion_moves):
-                    announce(f"Playing expression and sound: {emotion_name}")
-                    mini.play_move(emotion, initial_goto_duration=0.5)
-                    result["expressions"].append(
-                        {
-                            "name": emotion_name,
-                            "duration_seconds": round(emotion.duration, 2),
-                        }
-                    )
-                    result["sound_effects"].append(emotion.sound_path.name)
-                announce("All expressions and sound effects completed")
-            except Exception as exc:
-                result["errors"].append(f"Motion or expression failed: {type(exc).__name__}: {exc}")
-            finally:
-                announce("Returning to the sleep pose and disabling motors")
-                if motors_enabled:
-                    try:
-                        mini.goto_sleep()
-                        result["parked_in_sleep_pose"] = True
-                    except Exception as exc:
-                        result["errors"].append(
-                            f"Could not reach the sleep pose: {type(exc).__name__}: {exc}"
-                        )
-                    try:
-                        mini.disable_motors()
-                    except Exception as exc:
-                        result["errors"].append(
-                            f"Could not release motor torque: {type(exc).__name__}: {exc}"
-                        )
-    except Exception as exc:
-        result["errors"].append(f"Reachy SDK connection failed: {type(exc).__name__}: {exc}")
-    finally:
-        if motors_may_have_changed:
-            try:
-                result["motor_mode_after"] = set_global_motor_mode_disabled()
-            except Exception as exc:
-                result["errors"].append(
-                    f"Could not verify disabled motor mode: {type(exc).__name__}: {exc}"
-                )
 
-    complete_sequence = (
-        len(result["warmup_moves"]) == 4
-        and len(result["expressions"]) == len(EMOTION_NAMES)
-        and result["parked_in_sleep_pose"]
-        and result["motor_mode_after"] == "disabled"
+def _update_completed_report(cleanup_result: dict) -> None:
+    """把 finally 中最后一次电机清理结果同步到已生成的报告。
+
+    Update the completed report with the final motor-cleanup result produced by the
+    outer ``finally`` block.
+    """
+    if not _ACTIVE_RUN:
+        return
+    report = _ACTIVE_RUN.get("report")
+    if not isinstance(report, dict):
+        return
+
+    report = copy.deepcopy(report)
+    details = copy.deepcopy(_ACTIVE_RUN["details"])
+    checks = copy.deepcopy(_ACTIVE_RUN["checks"])
+    final_cleanup = _record_final_cleanup_result(checks, details, cleanup_result)
+
+    report["motor_control_mode_after"] = (final_cleanup or {}).get("motor_mode_after")
+    report["details"] = details
+    report["checks"] = checks
+    failed_required = sum(
+        check.get("required") and check.get("status") == "failed" for check in checks
     )
-    if complete_sequence and not result["errors"]:
-        result["status"] = "passed"
-        announce("Movement demo finished; motor mode is disabled")
+    report["status"] = "passed" if failed_required == 0 else "failed"
+    report["summary"] = {
+        "checks": len(checks),
+        "passed": sum(check.get("status") == "passed" for check in checks),
+        "warnings": sum(check.get("status") == "warning" for check in checks),
+        "failed_required": failed_required,
+    }
+    write_report(report)
+    _ACTIVE_RUN["report"] = report
+    _ACTIVE_RUN["details"] = details
+    _ACTIVE_RUN["checks"] = checks
+
+
+def _record_final_cleanup_result(
+    checks: list[dict],
+    details: dict,
+    cleanup_result: dict | None,
+) -> dict | None:
+    """统一记录最终清理尝试，避免报告详情与必需检查状态不一致。
+
+    Keep the final cleanup attempt consistent across report details and its required
+    check, preserving earlier attempts when a retry occurs.
+    """
+    previous_result = details.get("motion_cleanup")
+    attempts = details.get("motion_cleanup_attempts", [])
+    if cleanup_result is not None:
+        if previous_result is not None and previous_result is not cleanup_result:
+            if not attempts:
+                attempts.append(previous_result)
+            attempts.append(cleanup_result)
+            details["motion_cleanup_attempts"] = attempts
+        details["motion_cleanup"] = cleanup_result
+
+    final_result = cleanup_result or details.get("motion_cleanup")
+    if final_result is None:
+        return None
+
+    motion_result = details.get("motion_demo")
+    if isinstance(motion_result, dict):
+        motion_result["cleanup"] = final_result
+        motion_result["parked_in_sleep_pose"] = final_result.get(
+            "parked_in_sleep_pose", False
+        )
+        motion_result["motor_mode_after"] = final_result.get("motor_mode_after")
+
+    motion_check = next(
+        (check for check in checks if check.get("name") == "motion_emotion_and_sound_demo"),
+        None,
+    )
+    if motion_check is not None:
+        motion_check["cleanup"] = final_result
+        motion_check["parked_in_sleep_pose"] = final_result.get(
+            "parked_in_sleep_pose", False
+        )
+        motion_check["motor_mode_after"] = final_result.get("motor_mode_after")
+
+    cleanup_check = next(
+        (check for check in checks if check.get("name") == "motor_cleanup"),
+        None,
+    )
+    if cleanup_check is None:
+        cleanup_check = append_check(
+            checks,
+            "motor_cleanup",
+            "ReachyMini.goto_sleep/disable_motors",
+            True,
+            final_result,
+        )
     else:
-        announce("Movement demo did not complete cleanly; see the JSON report")
-    return result
+        cleanup_check.update(final_result)
+    if attempts:
+        cleanup_check["attempts"] = attempts
+    return final_result
+
+
+def load_testitem(name: str) -> ModuleType:
+    """加载并缓存名为 ``testitem-<name>.py`` 的自检阶段模块。
+
+    Load and cache the self-test stage module named ``testitem-<name>.py``.
+    """
+    if name in _TESTITEMS:
+        return _TESTITEMS[name]
+
+    module_path = SELFTEST_DIR / f"testitem-{name}.py"
+    spec = importlib.util.spec_from_file_location(f"selftest_testitem_{name}", module_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load self-test item: {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _TESTITEMS[name] = module
+    return module
+
+
+def append_check(
+    checks: list[dict],
+    name: str,
+    path: str,
+    required: bool,
+    result: dict,
+) -> dict:
+    """将阶段结果加入检查列表，并返回可供清理阶段更新的报告项。
+
+    Add a stage result to the checks and return its report entry for cleanup updates.
+    """
+    check = {"name": name, "path": path, "required": required, **result}
+    checks.append(check)
+    return check
+
+
+def announce_stage_result(
+    name: str,
+    result: dict,
+    tts: ModuleType | None,
+    mini: object | None = None,
+) -> None:
+    """用英语播报已完成阶段的成功或失败结果，并记录播报状态。
+
+    Announce a completed stage's success or failure in English and record playback status.
+    """
+    passed = result.get("status") == "passed"
+    if tts is None:
+        result["result_announcement"] = {
+            "status": "failed",
+            "error": "Shared TTS module could not be loaded",
+        }
+        return
+
+    try:
+        announcement = tts.announce_test_result(name, passed, mini=mini)
+    except Exception as exc:
+        announcement = {
+            "status": "failed",
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    result["result_announcement"] = announcement
+
+
+def append_announcement_check(checks: list[dict], stage_name: str, result: dict) -> dict:
+    """把英语结果播报单独记为必需检查，保留原功能测试的真实结论。
+
+    Record English result playback as a separate required check while preserving the
+    underlying functional test's actual outcome.
+    """
+    announcement = result.get("result_announcement") or {
+        "status": "failed",
+        "error": "No result announcement was recorded",
+    }
+    errors = []
+    if announcement.get("status") != "passed":
+        errors.append(
+            announcement.get("error", f"Could not announce {stage_name} test result")
+        )
+    stage_key = stage_name.casefold().replace(" ", "_")
+    return append_check(
+        checks,
+        f"{stage_key}_result_announcement",
+        "shared Piper TTS result announcement",
+        True,
+        {
+            "status": "passed" if not errors else "failed",
+            "announcement": announcement,
+            "errors": errors,
+        },
+    )
 
 
 def write_report(report: dict) -> None:
-    """以临时文件加原子替换的方式写入 JSON 自检报告。
+    """先写入同目录临时文件，再原子替换自检报告以避免留下半份 JSON。
 
-    Write the JSON self-test report using a temporary file and atomic replacement.
+    Write to a temporary file in the same directory, then atomically replace the report
+    so an interrupted run cannot leave a partial JSON document.
     """
     REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = None
@@ -345,109 +360,481 @@ def write_report(report: dict) -> None:
             temporary_path.unlink()
 
 
-def main() -> int:
-    """执行 API、相机和动作自检，写入报告并返回成功或失败状态码。
+def _failed_stage(error: str, *, skipped: bool = False) -> dict:
+    """创建统一格式的失败阶段结果，并可标记阶段因前置失败而跳过。
 
-    Run API, camera, and motion checks, write the report, and return an exit status.
+    Create a consistently shaped failed-stage result and optionally mark it as skipped
+    because a prerequisite failed.
     """
-    started_at = datetime.now(timezone.utc).isoformat()
-    checks = []
-    details = {}
-    inventory = None
+    result = {"status": "failed", "errors": [error]}
+    if skipped:
+        result["skipped"] = True
+    return result
 
-    inventory_result, specification = check_endpoint(
-        "openapi_inventory", "/openapi.json", required=True
+
+def _record_motion_cleanup(
+    checks: list[dict],
+    details: dict,
+    motion_result: dict,
+    motion_check: dict,
+    cleanup_result: dict,
+) -> None:
+    """单独记录电机清理结果，避免事后改变已经播报的动作测试结论。
+
+    Record motor cleanup as its own required check so cleanup cannot silently rewrite
+    a motion result that was already announced to the operator.
+    """
+    global _POSE_CLEANUP_COMPLETE
+    details["motion_cleanup"] = cleanup_result
+    motion_result["cleanup"] = cleanup_result
+    motion_check["cleanup"] = cleanup_result
+    checks.append(
+        {
+            "name": "motor_cleanup",
+            "path": "ReachyMini.goto_sleep/disable_motors",
+            "required": True,
+            **cleanup_result,
+        }
     )
-    checks.append(inventory_result)
-    if inventory_result["status"] == "passed":
-        try:
-            inventory = inventory_api(specification)
-        except (AttributeError, ValueError) as exc:
-            inventory_result["status"] = "failed"
-            inventory_result["detail"] = str(exc)
+    if cleanup_result.get("status") == "passed":
+        _POSE_CLEANUP_COMPLETE = True
 
-    for name, path, required in READ_ONLY_ENDPOINTS:
-        result, body = check_endpoint(name, path, required)
-        checks.append(result)
-        if name == "daemon_status" and isinstance(body, dict):
-            backend = body.get("backend_status") or {}
-            result["daemon_state"] = body.get("state")
-            result["daemon_version"] = body.get("version")
-            result["backend_ready"] = backend.get("ready")
-            result["motor_control_mode"] = backend.get("motor_control_mode")
-            if body.get("state") != "running" or backend.get("ready") is not True:
-                result["status"] = "failed"
-                result["detail"] = "Reachy daemon is not running and ready"
-        elif name == "motor_status" and isinstance(body, dict):
-            result["motor_mode"] = body.get("mode")
+
+def _cleanup_startup_pose(startup_result: dict) -> dict:
+    """在阶段跳过或意外异常时仍尝试收回启动时展开的头部并释放电机。
+
+    If later stages are skipped or fail unexpectedly, still try to retract the head
+    extended at startup and release motor torque.
+    """
+    if not startup_result.get("motors_may_have_changed"):
+        return {
+            "status": "passed",
+            "parked_in_sleep_pose": False,
+            "motor_mode_after": None,
+            "errors": [],
+            "not_required": True,
+        }
+
+    previous_cleanup = startup_result.get("startup_cleanup")
+    if previous_cleanup and previous_cleanup.get("status") == "passed":
+        return previous_cleanup
 
     try:
-        details["camera_frame"] = check_camera_frame()
-        checks.append(
-            {
-                "name": "camera_frame",
-                "path": "ReachyMini.media.get_frame",
-                "required": True,
-                "status": "passed",
-                **details["camera_frame"],
-            }
-        )
+        from selftest_common import create_reachy_mini
+
+        motion_module = load_testitem("motion")
+        with create_reachy_mini() as cleanup_mini:
+            return motion_module.cleanup_motion_test(cleanup_mini, startup_result)
     except Exception as exc:
-        checks.append(
-            {
-                "name": "camera_frame",
-                "path": "ReachyMini.media.get_frame",
-                "required": True,
+        from selftest_common import set_global_motor_mode_disabled
+
+        cleanup_result = {
+            "status": "failed",
+            "parked_in_sleep_pose": False,
+            "motor_mode_after": None,
+            "errors": [
+                f"Could not reconnect to Reachy to park the head: {type(exc).__name__}: {exc}"
+            ],
+        }
+        try:
+            cleanup_result["motor_mode_after"] = set_global_motor_mode_disabled()
+        except Exception as motor_exc:
+            cleanup_result["errors"].append(
+                f"REST motor-disable fallback failed: {type(motor_exc).__name__}: {motor_exc}"
+            )
+        return cleanup_result
+
+
+def _run_motion_and_wifi_stages(
+    checks: list[dict],
+    details: dict,
+    tts: ModuleType | None,
+    may_run: bool,
+    startup_result: dict,
+) -> None:
+    """执行动作和 Wi-Fi 播报，并保证最后的语音完成后再收回头部。
+
+    Run the motion and Wi-Fi stages, keeping Reachy awake until all final speech has
+    finished and then returning it to the sleep pose.
+    """
+    motion_module = None
+    motion_result = None
+    motion_check = None
+    wifi_result = None
+    wifi_check = None
+
+    if not may_run:
+        reason = "A required startup or earlier test stage did not pass"
+        motion_result = _failed_stage(reason, skipped=True)
+        details["motion_demo"] = motion_result
+        motion_check = append_check(
+            checks,
+            "motion_emotion_and_sound_demo",
+            "ReachyMini.goto_target/play_move/goto_sleep",
+            True,
+            motion_result,
+        )
+        announce_stage_result("Motion", motion_result, tts)
+        motion_check.update(motion_result)
+        append_announcement_check(checks, "Motion", motion_result)
+
+        wifi_result = _failed_stage("The motion test was skipped", skipped=True)
+        details["wifi_announcement"] = wifi_result
+        wifi_check = append_check(
+            checks,
+            "wifi_connectivity_announcement",
+            "/wifi/status, wireless IPv4/IPv6, Piper TTS",
+            True,
+            wifi_result,
+        )
+        announce_stage_result("Wi-Fi", wifi_result, tts)
+        wifi_check.update(wifi_result)
+        append_announcement_check(checks, "Wi-Fi", wifi_result)
+        try:
+            cleanup_result = _cleanup_startup_pose(startup_result)
+        except Exception as exc:
+            cleanup_result = {
                 "status": "failed",
-                "detail": f"{type(exc).__name__}: {exc}",
+                "parked_in_sleep_pose": False,
+                "motor_mode_after": None,
+                "errors": [f"{type(exc).__name__}: {exc}"],
             }
+        _record_motion_cleanup(
+            checks, details, motion_result, motion_check, cleanup_result
+        )
+        return
+
+    try:
+        from selftest_common import create_reachy_mini
+
+        motion_module = load_testitem("motion")
+        wifi_module = load_testitem("wifi")
+        with create_reachy_mini() as mini:
+            try:
+                try:
+                    motion_result = motion_module.run_motion_test(
+                        mini, startup_result=startup_result
+                    )
+                except Exception as exc:
+                    motion_result = _failed_stage(f"{type(exc).__name__}: {exc}")
+                details["motion_demo"] = motion_result
+                motion_check = append_check(
+                    checks,
+                    "motion_emotion_and_sound_demo",
+                    "ReachyMini.goto_target/play_move",
+                    True,
+                    motion_result,
+                )
+                announce_stage_result("Motion", motion_result, tts, mini=mini)
+                motion_check.update(motion_result)
+                motion_check["status"] = motion_result["status"]
+                append_announcement_check(checks, "Motion", motion_result)
+
+                try:
+                    wifi_result = wifi_module.run_wifi_test(mini=mini)
+                except Exception as exc:
+                    wifi_result = _failed_stage(f"{type(exc).__name__}: {exc}")
+                details["wifi_announcement"] = wifi_result
+                wifi_check = append_check(
+                    checks,
+                    "wifi_connectivity_announcement",
+                    "/wifi/status, wireless IPv4/IPv6, Piper TTS",
+                    True,
+                    wifi_result,
+                )
+                announce_stage_result("Wi-Fi", wifi_result, tts, mini=mini)
+                wifi_check.update(wifi_result)
+                wifi_check["status"] = wifi_result["status"]
+                append_announcement_check(checks, "Wi-Fi", wifi_result)
+            finally:
+                previous_sigterm = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                previous_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+                try:
+                    if motion_result is None:
+                        motion_result = _failed_stage(
+                            "The motion stage stopped before producing a result"
+                        )
+                        details["motion_demo"] = motion_result
+                    if motion_check is None:
+                        motion_check = append_check(
+                            checks,
+                            "motion_emotion_and_sound_demo",
+                            "ReachyMini.goto_target/play_move",
+                            True,
+                            motion_result,
+                        )
+                    cleanup_source = {
+                        "motors_may_have_changed": bool(
+                            startup_result.get("motors_may_have_changed")
+                            or motion_result.get("motors_may_have_changed")
+                        ),
+                        "motors_enabled": bool(
+                            startup_result.get("motors_enabled")
+                            or motion_result.get("motors_enabled")
+                        ),
+                    }
+                    try:
+                        cleanup_result = motion_module.cleanup_motion_test(
+                            mini, cleanup_source
+                        )
+                    except BaseException as cleanup_exc:
+                        cleanup_result = {
+                            "status": "failed",
+                            "parked_in_sleep_pose": False,
+                            "motor_mode_after": None,
+                            "errors": [
+                                f"{type(cleanup_exc).__name__}: {cleanup_exc}"
+                            ],
+                        }
+                    motion_result["parked_in_sleep_pose"] = cleanup_result.get(
+                        "parked_in_sleep_pose", False
+                    )
+                    motion_result["motor_mode_after"] = cleanup_result.get(
+                        "motor_mode_after"
+                    )
+                    _record_motion_cleanup(
+                        checks, details, motion_result, motion_check, cleanup_result
+                    )
+                    motion_check["parked_in_sleep_pose"] = motion_result[
+                        "parked_in_sleep_pose"
+                    ]
+                    motion_check["motor_mode_after"] = motion_result[
+                        "motor_mode_after"
+                    ]
+                finally:
+                    signal.signal(signal.SIGINT, previous_sigint)
+                    signal.signal(signal.SIGTERM, previous_sigterm)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        session_result = {
+            "status": "failed",
+            "errors": [f"Reachy motion/Wi-Fi session failed: {error}"],
+        }
+        details["robot_session"] = session_result
+        append_check(
+            checks,
+            "robot_session",
+            "ReachyMini context and stage execution",
+            True,
+            session_result,
+        )
+        if motion_result is None:
+            motion_result = _failed_stage(error)
+            details["motion_demo"] = motion_result
+            motion_check = append_check(
+                checks,
+                "motion_emotion_and_sound_demo",
+                "ReachyMini.goto_target/play_move",
+                True,
+                motion_result,
+            )
+            announce_stage_result("Motion", motion_result, tts)
+            motion_check.update(motion_result)
+            append_announcement_check(checks, "Motion", motion_result)
+        if wifi_result is None:
+            wifi_result = _failed_stage(error)
+            details["wifi_announcement"] = wifi_result
+            wifi_check = append_check(
+                checks,
+                "wifi_connectivity_announcement",
+                "/wifi/status, wireless IPv4/IPv6, Piper TTS",
+                True,
+                wifi_result,
+            )
+            announce_stage_result("Wi-Fi", wifi_result, tts)
+            wifi_check.update(wifi_result)
+            append_announcement_check(checks, "Wi-Fi", wifi_result)
+
+    if "motion_cleanup" not in details:
+        cleanup_source = {
+            "motors_may_have_changed": bool(
+                startup_result.get("motors_may_have_changed")
+                or (motion_result and motion_result.get("motors_may_have_changed"))
+            ),
+            "motors_enabled": bool(
+                startup_result.get("motors_enabled")
+                or (motion_result and motion_result.get("motors_enabled"))
+            ),
+        }
+        try:
+            cleanup_result = _cleanup_startup_pose(cleanup_source)
+        except Exception as cleanup_exc:
+            cleanup_result = {
+                "status": "failed",
+                "parked_in_sleep_pose": False,
+                "motor_mode_after": None,
+                "errors": [f"{type(cleanup_exc).__name__}: {cleanup_exc}"],
+            }
+        if motion_result is None:
+            motion_result = _failed_stage("Motion stage did not produce a result")
+            details["motion_demo"] = motion_result
+        if motion_check is None:
+            motion_check = append_check(
+                checks,
+                "motion_emotion_and_sound_demo",
+                "ReachyMini.goto_target/play_move",
+                True,
+                motion_result,
+            )
+        _record_motion_cleanup(
+            checks, details, motion_result, motion_check, cleanup_result
         )
 
-    camera_check = next(check for check in checks if check["name"] == "camera_frame")
-    failed_before_motion = any(
-        check["required"] and check["status"] == "failed" for check in checks
+
+def _run_selftest() -> int:
+    """先展开 Reachy 头部，再运行各阶段并写入完整 JSON 自检报告。
+
+    Extend Reachy's head before the API checks, then run each stage and write the
+    complete JSON self-test report.
+    """
+    started_at = datetime.now(timezone.utc).isoformat()
+    checks: list[dict] = []
+    details: dict = {}
+    inventory = None
+    global _ACTIVE_POSE_STATE, _ACTIVE_RUN, _REPORT_WRITTEN
+    startup_result = {
+        "status": "pending",
+        "head_extended": False,
+        "motors_may_have_changed": False,
+        "motors_enabled": False,
+        "errors": [],
+    }
+    _ACTIVE_POSE_STATE = startup_result
+    _ACTIVE_RUN = {
+        "started_at": started_at,
+        "checks": checks,
+        "details": details,
+        "inventory": None,
+    }
+    try:
+        import tts
+    except Exception:
+        tts = None
+
+    try:
+        motion_module = load_testitem("motion")
+        motion_module.prepare_selftest_pose(startup_result)
+    except Exception as exc:
+        startup_result = _failed_stage(f"{type(exc).__name__}: {exc}")
+    details["startup_pose"] = startup_result
+    startup_check = append_check(
+        checks,
+        "startup_pose",
+        "ReachyMini.enable_motors/wake_up before API checks",
+        True,
+        startup_result,
     )
-    if not failed_before_motion and camera_check["status"] == "passed":
-        motion_demo = run_motion_and_emotion_demo()
-        details["motion_demo"] = motion_demo
-        checks.append(
-            {
-                "name": "motion_emotion_and_sound_demo",
-                "path": "ReachyMini.goto_target/play_move/goto_sleep",
-                "required": True,
-                **motion_demo,
+    startup_check["status"] = startup_result.get("status", "failed")
+
+    if startup_result.get("status") == "passed" and startup_result.get("head_extended"):
+        try:
+            api_checks, inventory = load_testitem("api").run_api_test()
+            _ACTIVE_RUN["inventory"] = inventory
+            checks.extend(api_checks)
+            failed_api_checks = [
+                check
+                for check in api_checks
+                if check["required"] and check["status"] == "failed"
+            ]
+            api_result = {
+                "status": "failed" if failed_api_checks else "passed",
+                "endpoint_checks": len(api_checks),
+                "failed_required_checks": [check["name"] for check in failed_api_checks],
+                "errors": [],
             }
-        )
+        except Exception as exc:
+            api_result = _failed_stage(f"{type(exc).__name__}: {exc}")
     else:
-        checks.append(
-            {
-                "name": "motion_emotion_and_sound_demo",
-                "path": "ReachyMini.goto_target/play_move/goto_sleep",
-                "required": True,
-                "status": "skipped",
-                "detail": "A required API or camera check failed",
-            }
+        api_result = _failed_stage(
+            "API checks were skipped because the head did not extend successfully",
+            skipped=True,
         )
+    details["api_test"] = api_result
+    api_check = append_check(
+        checks,
+        "api_test_item",
+        "testitem-api.py",
+        True,
+        api_result,
+    )
+    announce_stage_result("API", api_result, tts)
+    api_passed = api_result["status"] == "passed"
+    api_check.update(api_result)
+    append_announcement_check(checks, "API", api_result)
+
+    try:
+        camera_result = {
+            "status": "passed",
+            **load_testitem("camera").check_camera_frame(),
+        }
+    except Exception as exc:
+        camera_result = _failed_stage(f"{type(exc).__name__}: {exc}")
+    details["camera_frame"] = camera_result
+    camera_check = append_check(
+        checks,
+        "camera_frame",
+        "ReachyMini.media.get_frame",
+        True,
+        camera_result,
+    )
+    announce_stage_result("Camera", camera_result, tts)
+    camera_check.update(camera_result)
+    append_announcement_check(checks, "Camera", camera_result)
+
+    greeting_may_run = api_passed and camera_result["status"] == "passed"
+    if greeting_may_run:
+        try:
+            greeting_result = load_testitem("greeting").run_greeting_test()
+        except Exception as exc:
+            greeting_result = _failed_stage(f"{type(exc).__name__}: {exc}")
+    else:
+        greeting_result = _failed_stage(
+            "A required API or camera stage did not pass",
+            skipped=True,
+        )
+    details["welcome_speech"] = greeting_result
+    greeting_check = append_check(
+        checks,
+        "welcome_speech",
+        "Piper ONNX / shared TTS",
+        True,
+        greeting_result,
+    )
+    announce_stage_result("Greeting", greeting_result, tts)
+    greeting_check.update(greeting_result)
+    append_announcement_check(checks, "Greeting", greeting_result)
+
+    _run_motion_and_wifi_stages(
+        checks,
+        details,
+        tts,
+        may_run=(
+            startup_result.get("status") == "passed"
+            and greeting_result["status"] == "passed"
+        ),
+        startup_result=startup_result,
+    )
 
     failed_required = sum(
-        check["required"] and check["status"] == "failed" for check in checks
+        check.get("required") and check.get("status") == "failed" for check in checks
     )
     daemon_check = next(
-        (check for check in checks if check["name"] == "daemon_status"), {}
+        (check for check in checks if check.get("name") == "daemon_status"), {}
     )
+    motion_result = details.get("motion_demo") or {}
+    cleanup_result = details.get("motion_cleanup") or {}
     report = {
         "started_at": started_at,
         "daemon_url": DAEMON_URL,
         "daemon_version": daemon_check.get("daemon_version"),
         "motor_control_mode": daemon_check.get("motor_control_mode"),
-        "motor_control_mode_after": (details.get("motion_demo") or {}).get(
-            "motor_mode_after"
-        ),
+        "motor_control_mode_after": cleanup_result.get("motor_mode_after")
+        or motion_result.get("motor_mode_after"),
         "status": "passed" if failed_required == 0 else "failed",
         "summary": {
             "checks": len(checks),
-            "passed": sum(check["status"] == "passed" for check in checks),
-            "warnings": sum(check["status"] == "warning" for check in checks),
+            "passed": sum(check.get("status") == "passed" for check in checks),
+            "warnings": sum(check.get("status") == "warning" for check in checks),
             "failed_required": failed_required,
         },
         "api_inventory": inventory,
@@ -460,10 +847,36 @@ def main() -> int:
     except OSError as exc:
         print(f"Could not write self-test report: {exc}", file=sys.stderr)
         return 1
+    _ACTIVE_RUN["report"] = report
+    _REPORT_WRITTEN = True
 
-    print(json.dumps(report, indent=2, ensure_ascii=False))
-    print(f"Self-test report: {REPORT_PATH}")
     return 0 if report["status"] == "passed" else 1
+
+
+def main() -> int:
+    """运行完整自检，并确保正常退出、异常或 SIGTERM 都进入同步清理。
+
+    Run the full self-test and guarantee synchronous cleanup on normal return,
+    exceptions, or SIGTERM.
+    """
+    global _ACTIVE_POSE_STATE, _ACTIVE_RUN, _POSE_CLEANUP_COMPLETE, _REPORT_WRITTEN
+    _ACTIVE_POSE_STATE = None
+    _ACTIVE_RUN = None
+    _POSE_CLEANUP_COMPLETE = False
+    _REPORT_WRITTEN = False
+    signal.signal(signal.SIGTERM, _handle_termination)
+    try:
+        run_result = _run_selftest()
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        _finalize_run()
+    report = _ACTIVE_RUN.get("report") if _ACTIVE_RUN else None
+    if isinstance(report, dict):
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(f"Self-test report: {REPORT_PATH}")
+        return 0 if report.get("status") == "passed" else 1
+    return run_result
 
 
 if __name__ == "__main__":
