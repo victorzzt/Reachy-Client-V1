@@ -6,6 +6,9 @@ Stage four gently moves Reachy and plays the cached expression sound clips.
 from __future__ import annotations
 
 import math
+import signal
+
+import numpy as np
 
 from selftest_common import (
     announce,
@@ -43,8 +46,17 @@ def prepare_selftest_pose(result: dict | None = None) -> dict:
                 mini.wake_up()
                 result["head_extended"] = True
             except BaseException:
-                # Release the motors on SIGTERM/KeyboardInterrupt while this client is alive.
-                result["startup_cleanup"] = cleanup_motion_test(mini, result)
+                # 趁启动连接仍可用时清理。外层会继续使用本轮收头标记。
+                #
+                # Clean up while the startup connection is live. The runner will
+                # reuse this run's sleep command flag.
+                previous_sigterm = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                previous_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+                try:
+                    result["startup_cleanup"] = cleanup_motion_test(mini, result)
+                finally:
+                    signal.signal(signal.SIGINT, previous_sigint)
+                    signal.signal(signal.SIGTERM, previous_sigterm)
                 raise
         result["status"] = "passed"
     except Exception as exc:
@@ -154,41 +166,49 @@ def run_motion_test(mini: object, startup_result: dict | None = None) -> dict:
     return result
 
 
-def _positions_match_sleep_pose(head_positions: list[float], antenna_positions: list[float]) -> bool:
-    """将实测关节位置与 Reachy SDK 的睡眠姿态目标逐关节比较。
+def _measure_sleep_pose(mini: object, cleanup: dict, when: str) -> bool:
+    """用 SDK 收头时实际下发的头部位姿和天线角度核验终点，并记录实测值。
 
-    Compare measured joint positions with the Reachy SDK sleep-pose target joint by
-    joint.
+    Verify the endpoint against the head pose and antenna angles the SDK actually
+    commands for sleep, and record the measurements.
     """
     from reachy_mini.reachy_mini import (
         SLEEP_ANTENNAS_JOINT_POSITIONS,
-        SLEEP_HEAD_JOINT_POSITIONS,
+        SLEEP_HEAD_POSE,
     )
 
-    tolerance_radians = 0.15
+    head_pose = np.asarray(mini.get_current_head_pose(), dtype=float)
+    head_joints, antenna_joints = mini.get_current_joint_positions()
+    cleanup[f"head_joint_positions_{when}"] = [float(value) for value in head_joints]
+    cleanup[f"antenna_joint_positions_{when}"] = [float(value) for value in antenna_joints]
+    if head_pose.shape != (4, 4) or not np.isfinite(head_pose).all():
+        raise ValueError("Reachy returned an invalid head pose")
+    cleanup[f"head_pose_{when}"] = head_pose.tolist()
+
+    translation_error = float(np.linalg.norm(head_pose[:3, 3] - SLEEP_HEAD_POSE[:3, 3]))
+    relative_rotation = SLEEP_HEAD_POSE[:3, :3].T @ head_pose[:3, :3]
+    rotation_error = math.acos(
+        float(np.clip((np.trace(relative_rotation) - 1.0) / 2.0, -1.0, 1.0))
+    )
+    cleanup[f"head_translation_error_m_{when}"] = translation_error
+    cleanup[f"head_rotation_error_rad_{when}"] = rotation_error
     return (
-        len(head_positions) == len(SLEEP_HEAD_JOINT_POSITIONS)
-        and len(antenna_positions) == len(SLEEP_ANTENNAS_JOINT_POSITIONS)
+        translation_error <= 0.010
+        and rotation_error <= 0.15
+        and len(antenna_joints) == len(SLEEP_ANTENNAS_JOINT_POSITIONS)
         and all(
             math.isfinite(float(actual))
-            and abs(float(actual) - float(target)) <= tolerance_radians
-            for actual, target in zip(head_positions, SLEEP_HEAD_JOINT_POSITIONS)
-        )
-        and all(
-            math.isfinite(float(actual))
-            and abs(float(actual) - float(target)) <= tolerance_radians
-            for actual, target in zip(
-                antenna_positions, SLEEP_ANTENNAS_JOINT_POSITIONS
-            )
+            and abs(float(actual) - target) <= 0.15
+            for actual, target in zip(antenna_joints, SLEEP_ANTENNAS_JOINT_POSITIONS)
         )
     )
 
 
-def cleanup_motion_test(mini: object, motion_result: dict) -> dict:
-    """完成所有语音后让 Reachy 回到睡眠姿态，并确认电机已禁用。
+def cleanup_motion_test(mini: object, pose_state: dict) -> dict:
+    """所有语音结束后最多发出一次收头指令，核验姿态并禁用电机。
 
-    Return Reachy to its sleep pose after all speech and verify that motor torque is
-    disabled.
+    After all speech, issue at most one sleep movement, verify the pose, and
+    disable the motors.
     """
     cleanup = {
         "status": "passed",
@@ -197,12 +217,11 @@ def cleanup_motion_test(mini: object, motion_result: dict) -> dict:
         "motor_mode_after": None,
         "errors": [],
     }
-    if not motion_result.get("motors_may_have_changed"):
+    if not pose_state.get("motors_may_have_changed"):
         cleanup["not_required"] = True
         return cleanup
 
     try:
-        announce("Checking the sleep pose and disabling motors")
         status_code, motor_status = get_json("/api/motors/status")
         if (
             not 200 <= status_code < 300
@@ -215,39 +234,31 @@ def cleanup_motion_test(mini: object, motion_result: dict) -> dict:
         motor_mode = motor_status["mode"]
         cleanup["motor_mode_before"] = motor_mode
 
-        head_before, antennas_before = mini.get_current_joint_positions()
-        cleanup["head_joint_positions_before"] = [float(v) for v in head_before]
-        cleanup["antenna_joint_positions_before"] = [
-            float(v) for v in antennas_before
-        ]
         should_park = bool(
-            motion_result.get("motors_enabled") or motion_result.get("head_extended")
+            pose_state.get("motors_enabled") or pose_state.get("head_extended")
         )
-        already_parked = _positions_match_sleep_pose(head_before, antennas_before)
-        if already_parked:
-            cleanup["parked_in_sleep_pose"] = True
-            cleanup["sleep_pose_verified"] = True
-        elif motor_mode == "disabled" and should_park:
-            announce("Re-enabling motors for a verified sleep-pose retry")
-            mini.enable_motors()
-            motor_mode = "enabled"
-
-        if not already_parked and motor_mode == "enabled":
+        try:
+            parked = _measure_sleep_pose(mini, cleanup, "before")
+        except Exception as exc:
+            parked = False
+            cleanup["pose_read_before_error"] = f"{type(exc).__name__}: {exc}"
+        # 在发出指令前记账。超时或中断后，清理可以再次核验并禁用电机。
+        #
+        # Mark the command before sending it. Cleanup after a timeout or interruption
+        # can verify the pose again and release motor torque.
+        if not parked and motor_mode == "enabled" and not pose_state.get("sleep_command_sent"):
+            try:
+                announce("Returning Reachy to the sleep pose")
+            except OSError:
+                pass
+            pose_state["sleep_command_sent"] = True
             mini.goto_sleep()
-            head_after, antennas_after = mini.get_current_joint_positions()
-            cleanup["head_joint_positions_after"] = [float(v) for v in head_after]
-            cleanup["antenna_joint_positions_after"] = [
-                float(v) for v in antennas_after
-            ]
-            cleanup["sleep_pose_verified"] = _positions_match_sleep_pose(
-                head_after, antennas_after
-            )
-            cleanup["parked_in_sleep_pose"] = cleanup["sleep_pose_verified"]
-            if not cleanup["sleep_pose_verified"]:
-                cleanup["errors"].append(
-                    "Reachy did not reach the verified sleep-pose joint positions"
-                )
-        elif not already_parked and not should_park:
+            parked = _measure_sleep_pose(mini, cleanup, "after")
+        cleanup["sleep_pose_verified"] = parked
+        cleanup["parked_in_sleep_pose"] = parked
+        if not parked and (should_park or pose_state.get("sleep_command_sent")):
+            cleanup["errors"].append("Reachy did not reach the verified sleep pose")
+        elif not parked:
             cleanup["not_required"] = True
     except Exception as exc:
         cleanup["errors"].append(
@@ -271,7 +282,7 @@ def cleanup_motion_test(mini: object, motion_result: dict) -> dict:
     if cleanup["motor_mode_after"] != "disabled":
         cleanup["status"] = "failed"
     if (
-        motion_result.get("motors_enabled") or motion_result.get("head_extended")
+        pose_state.get("motors_enabled") or pose_state.get("head_extended")
     ) and not cleanup["parked_in_sleep_pose"]:
         cleanup["status"] = "failed"
     if cleanup["errors"]:

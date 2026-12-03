@@ -4,6 +4,8 @@ At startup, the self-test enables the motors and extends Reachy's head before ch
 
 Each stage lives in a `testitem-<name>.py` file. `selftest.py` runs the stages in order and writes their individual results to the JSON report. Shared Piper synthesis, playback, and English test-result announcements live in `tts.py`; daemon and safety helpers live in `selftest_common.py`.
 
+Piper prepares greeting audio in the background during the API and camera checks. The greeting stage plays each language as soon as its WAV is ready. The report records synthesis and wait times for each greeting. Temporary WAVs are removed after playback. At the end of the run, the self-test sends at most one sleep movement and verifies the SDK's sleep pose and motor state.
+
 The current robot at `192.168.111.101` runs daemon `1.15.0`. Its OpenAPI document lists endpoints for apps, daemon status and control, camera and media, motors, movement, robot state and IMU, kinematics, audio and volume, Wi-Fi, NFC, Hugging Face authentication, and telemetry. The self-test reports the current GET route inventory from `/openapi.json` so it follows the daemon version installed on the robot.
 
 Before moving, the self-test loads all three emotion clips and verifies their bundled sound files are present. The motion angles are intentionally small. Progress is printed as each movement and expression plays. These actions run on every boot because the systemd unit is enabled, so make sure the robot has clear space around its head and antennas.
@@ -14,11 +16,13 @@ The API checks use `GET /api/daemon/status`, `GET /api/motors/status`, `GET /api
 
 每个阶段存放于一个 `testitem-<名称>.py` 文件。`selftest.py` 按顺序执行并把每阶段结果写入 JSON 报告；Piper 合成、播放和英语结果播报共用函数放在 `tts.py`，daemon 与安全清理共用函数放在 `selftest_common.py`。
 
+Piper 在检查 API 和相机时于后台合成问候语。问候阶段按配置顺序播放，每条 WAV 就绪后即可播放。报告会记录每条问候语的合成和等待时间，临时 WAV 播完即清理。自检结束时最多发出一次收头指令，并核验 SDK 的睡眠姿态及电机状态。
+
 动作开始前会先加载这三个表情，并确认对应音效文件已缓存；动作角度较小，执行过程中会逐步输出进度。systemd 单元已设为开机运行，因此每次重启都会执行这些动作，请确保机器人头部和天线周围有活动空间。
 
-The systemd unit `reachy-mini-selftest.service` starts after `reachy-mini-daemon.service` and retries while the daemon API is starting. It is enabled at boot on the robot. Each run writes the latest JSON report to `~/apps/logs/selftest-last.json`; progress and full console output are available with `journalctl -u reachy-mini-selftest.service`.
+The systemd unit `reachy-mini-selftest.service` waits for the daemon API to respond and runs once per boot when enabled. A failed self-test stays failed for inspection. Each run writes the latest JSON report to `~/apps/logs/selftest-last.json`. View progress and console output with `journalctl -u reachy-mini-selftest.service`.
 
-systemd 单元 `reachy-mini-selftest.service` 会在 `reachy-mini-daemon.service` 启动后运行，并在等待 daemon API 就绪时重试。该单元已设为开机自启。每次运行都会把最新 JSON 报告写入 `~/apps/logs/selftest-last.json`；动作进度和完整输出可通过 `journalctl -u reachy-mini-selftest.service` 查看。
+启用开机自检后，systemd 单元 `reachy-mini-selftest.service` 会等待 daemon API 响应，然后每次开机执行一次。自检失败时保留失败状态供排查。每次运行都会把最新 JSON 报告写入 `~/apps/logs/selftest-last.json`，并将进度和完整输出记入 `journalctl -u reachy-mini-selftest.service`。
 
 ## Piper voice setup
 

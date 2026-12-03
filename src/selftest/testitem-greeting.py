@@ -5,31 +5,44 @@ Stage three raises the speaker volume to maximum and plays every configured Pipe
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from typing import Iterator
+
 from selftest_common import announce
-from tts import set_speaker_volume_to_max, speak_many
+from tts import PreparedSpeech, play_prepared_speech, prepare_speech, set_speaker_volume_to_max
 
 
-def run_greeting_test() -> dict:
-    """加载当前语音配置，准备所有问候语并汇总逐条播放结果。
+@contextmanager
+def prepare_greetings() -> Iterator[tuple[dict, PreparedSpeech]]:
+    """读取本轮问候语配置，让 Piper 在 API 和相机阶段后台合成音频。
 
-    Load the active voice configuration, prepare every greeting, and collect its
-    individual playback result.
+    Read the run's greeting configuration and let Piper synthesize the audio
+    in the background during the API and camera stages.
+    """
+    from piper_tts import load_speech_plan
+
+    plan = load_speech_plan()
+    messages = [(speech["text"], speech["voice"]) for speech in plan["speeches"]]
+    with prepare_speech(messages, background=True) as prepared:
+        yield plan, prepared
+
+
+def run_greeting_test(speech_plan: dict, prepared: PreparedSpeech) -> dict:
+    """音量确认后按语言顺序播放，记录每条语音的合成耗时与实际等待时间。
+
+    Once the volume is verified, play the greetings in language order and record
+    each greeting's synthesis time and time spent waiting for the audio.
     """
     result = {
         "status": "failed",
         "speaker_volume": None,
-        "config": None,
-        "uses_local_config": None,
+        "config": speech_plan["config_path"],
+        "uses_local_config": speech_plan["uses_local_config"],
         "speeches": [],
         "errors": [],
     }
     try:
-        from piper_tts import load_speech_plan
-
         result["speaker_volume"] = set_speaker_volume_to_max()
-        speech_plan = load_speech_plan()
-        result["config"] = speech_plan["config_path"]
-        result["uses_local_config"] = speech_plan["uses_local_config"]
 
         for speech in speech_plan["speeches"]:
             voice = speech["voice"]
@@ -41,21 +54,14 @@ def run_greeting_test() -> dict:
                 "text": speech["text"],
             }
             result["speeches"].append(speech_result)
-        speech_results = speak_many(
-            [(speech["text"], speech["voice"]) for speech in speech_plan["speeches"]]
-        )
-        for speech, speech_result, tts_result in zip(
-            speech_plan["speeches"], result["speeches"], speech_results
-        ):
-            speech_result["status"] = tts_result["status"]
-            announce(
-                f"Piper {speech['language']} greeting "
-                f"{'completed' if tts_result['status'] == 'passed' else 'failed'}"
-            )
+        announce("Playing Piper greetings as their audio becomes ready")
+        speech_results = play_prepared_speech(prepared)
+        for speech_result, tts_result in zip(result["speeches"], speech_results):
+            speech_result.update(tts_result)
             if tts_result["status"] != "passed":
                 speech_result["error"] = tts_result.get("error", "Piper playback failed")
                 result["errors"].append(
-                    f"Piper {speech['language']} greeting failed: "
+                    f"Piper {speech_result['language']} greeting failed: "
                     f"{speech_result['error']}"
                 )
 

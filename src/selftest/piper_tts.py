@@ -42,6 +42,7 @@ G2PW_ARCHIVE_URL = (
 )
 VOICE_CONFIG = SELFTEST_DIR / ".env"
 VOICE_CONFIG_EXAMPLE = SELFTEST_DIR / ".env.example"
+PLAYBACK_TAIL_SECONDS = 0.30
 
 
 @contextmanager
@@ -418,12 +419,15 @@ def _synthesize_speech_locked(text: str, voice: dict, output_path: Path) -> None
     """在模型和 runtime 共享锁内运行 Piper，避免安装期间资源路径切换。
 
     Run Piper while holding shared model and runtime locks so installation cannot
-    switch or remove resources during synthesis; Chinese voices use the pinned G2PW
+    switch or remove resources during synthesis. Pinyin voices use the pinned G2PW
     cache instead of Piper's mutable first-use download.
     """
     runtime_dir = _active_runtime_dir()
-    language = str(voice.get("language", "")).casefold()
-    uses_g2pw = language == "zh" or language.startswith("zh_")
+    config_path = Path(voice["config_path"])
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        raise ValueError(f"Piper voice config must be a JSON object: {config_path}")
+    uses_g2pw = config.get("phoneme_type") == "pinyin"
     piper_python = runtime_dir / "piper-venv" / "bin" / "python"
     ffmpeg_binary = runtime_dir / "bin" / "ffmpeg"
     if not piper_python.is_file() or not piper_python.stat().st_mode & 0o111:
@@ -442,7 +446,7 @@ def _synthesize_speech_locked(text: str, voice: dict, output_path: Path) -> None
         "--model",
         str(voice["model_path"]),
         "--config",
-        str(voice["config_path"]),
+        str(config_path),
         "--output_file",
         str(output_path),
     ]
@@ -480,10 +484,10 @@ def _synthesize_speech_locked(text: str, voice: dict, output_path: Path) -> None
 
 
 def play_wav(wav_path: Path, mini: object) -> None:
-    """用 FFmpeg 将 WAV 转为扬声器采样率的 PCM，并分帧送入 Reachy。
+    """将 WAV 转为扬声器采样率的 PCM，再送入短静音让播放缓冲播完句尾。
 
-    Convert the WAV to speaker-rate PCM with FFmpeg and stream the samples to Reachy
-    in bounded frames.
+    Convert the WAV to speaker-rate PCM and stream a short silent tail so buffered
+    speech reaches the speaker before the playback pipeline stops.
     """
     output_rate = int(mini.media.get_output_audio_samplerate())
     if output_rate <= 0:
@@ -532,30 +536,16 @@ def play_wav(wav_path: Path, mini: object) -> None:
         raise RuntimeError("FFmpeg returned no audio samples")
 
     chunk_size = max(1, output_rate // 5)
+    silence = np.zeros(round(output_rate * PLAYBACK_TAIL_SECONDS), dtype=samples.dtype)
     playback_started = False
     try:
         mini.media.start_playing()
         playback_started = True
-        for start in range(0, samples.size, chunk_size):
-            frame = samples[start : start + chunk_size]
-            mini.media.push_audio_sample(frame)
-            time.sleep(frame.size / output_rate)
+        for segment in (samples, silence):
+            for start in range(0, segment.size, chunk_size):
+                frame = segment[start : start + chunk_size]
+                mini.media.push_audio_sample(frame)
+                time.sleep(frame.size / output_rate)
     finally:
         if playback_started:
             mini.media.stop_playing()
-
-
-def create_temporary_wav(text: str, voice: dict) -> tuple[tempfile.TemporaryDirectory, Path]:
-    """在私有临时目录中合成 WAV，并同时返回文件路径和清理句柄。
-
-    Synthesize a WAV in a private temporary directory and return both its path and the
-    cleanup handle.
-    """
-    tempdir = tempfile.TemporaryDirectory(prefix="reachy-selftest-piper-")
-    wav_path = Path(tempdir.name) / "welcome.wav"
-    try:
-        synthesize_speech(text, voice, wav_path)
-    except Exception:
-        tempdir.cleanup()
-        raise
-    return tempdir, wav_path

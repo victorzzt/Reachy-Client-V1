@@ -6,8 +6,17 @@ self-test stage.
 
 from __future__ import annotations
 
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+from functools import partial
+from pathlib import Path
+from typing import Callable, Iterator
 
 _VOLUME_CONFIRMED = False
+SpeechMessage = str | tuple[str, dict]
+PreparedSpeech = list[tuple[dict, Callable[[], tuple[Path, float]] | None]]
 
 
 def set_speaker_volume_to_max() -> int:
@@ -51,30 +60,42 @@ def _english_voice() -> dict:
     )
 
 
-def speak_many(
-    messages: list[str | tuple[str, dict]],
-    mini: object | None = None,
-) -> list[dict]:
-    """先合成一组句子，再按序播放并清理每个 WAV 临时目录。
+def _prepare_wav(text: str, voice: dict, path: Path) -> tuple[Path, float]:
+    """在线程中仅合成音频并记录耗时；设备播放留在调用线程。
 
-    Synthesize a group of sentences first, play them in order, and clean up every WAV
-    temporary directory afterward.
+    Synthesize audio on the worker and record its duration. The calling thread
+    owns device playback.
     """
-    from piper_tts import create_temporary_wav, play_wav
+    from piper_tts import synthesize_speech
 
-    results = []
-    prepared = []
-    tempdirs = []
-    default_voice = None
-    needs_default_voice = any(isinstance(message, str) for message in messages)
-    if needs_default_voice:
-        default_voice = _english_voice()
+    started = time.monotonic()
+    synthesize_speech(text, voice, path)
+    return path, round(time.monotonic() - started, 3)
 
-    try:
-        for message in messages:
+
+@contextmanager
+def prepare_speech(
+    messages: list[SpeechMessage], *, background: bool = False
+) -> Iterator[PreparedSpeech]:
+    """准备逐条合成任务和临时目录，可选用单一后台线程提早合成。
+
+    Prepare ordered synthesis tasks and their temporary directory, with the
+    option to start synthesis early on a single background worker.
+    """
+    needs_default_voice = any(isinstance(item, str) for item in messages)
+    default_voice = _english_voice() if needs_default_voice else None
+    with ExitStack() as resources:
+        directory = resources.enter_context(
+            tempfile.TemporaryDirectory(prefix="reachy-selftest-piper-")
+        )
+        worker = None
+        if background:
+            worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="selftest-piper")
+            resources.callback(worker.shutdown, wait=True, cancel_futures=True)
+        prepared: PreparedSpeech = []
+        for index, message in enumerate(messages):
             if isinstance(message, str):
-                text = message
-                voice = default_voice
+                text, voice = message, default_voice
             elif (
                 isinstance(message, tuple)
                 and len(message) == 2
@@ -83,62 +104,78 @@ def speak_many(
             ):
                 text, voice = message
             else:
-                results.append(
-                    {
-                        "status": "failed",
-                        "text": str(message),
-                        "error": "Expected text or a (text, voice) pair",
-                    }
-                )
+                prepared.append(({
+                    "status": "failed",
+                    "text": str(message),
+                    "error": "Expected text or a (text, voice) pair",
+                }, None))
                 continue
 
             item = {"status": "pending", "text": text, "voice": voice["name"]}
-            results.append(item)
-            try:
-                tempdir, wav_path = create_temporary_wav(text, voice)
-                tempdirs.append(tempdir)
-                prepared.append((item, wav_path))
-            except Exception as exc:
+            path = Path(directory) / f"{index}.wav"
+            synthesize = partial(_prepare_wav, text, voice, path)
+            resolve = worker.submit(synthesize).result if worker is not None else synthesize
+            prepared.append((item, resolve))
+        yield prepared
+
+
+def play_prepared_speech(prepared: PreparedSpeech, mini: object | None = None) -> list[dict]:
+    """沿用现有设备连接或打开一次媒体连接，按队列顺序逐条播放。
+
+    Reuse the existing device connection or open one media session, then play
+    each entry in queue order.
+    """
+    try:
+        if any(resolve is not None for _, resolve in prepared):
+            if mini is None:
+                from selftest_common import create_reachy_mini
+
+                with create_reachy_mini() as connected_mini:
+                    _play_prepared(prepared, connected_mini)
+            else:
+                _play_prepared(prepared, mini)
+    except Exception as exc:
+        for item, _ in prepared:
+            if item["status"] == "pending":
                 item["status"] = "failed"
                 item["error"] = f"{type(exc).__name__}: {exc}"
-
-        pending = [(item, path) for item, path in prepared]
-        if pending:
-            try:
-                if mini is None:
-                    from selftest_common import create_reachy_mini
-
-                    with create_reachy_mini() as connected_mini:
-                        _play_prepared(pending, connected_mini)
-                else:
-                    _play_prepared(pending, mini)
-            except Exception as exc:
-                for item, _ in pending:
-                    if item["status"] == "pending":
-                        item["status"] = "failed"
-                        item["error"] = f"{type(exc).__name__}: {exc}"
-    finally:
-        for tempdir in tempdirs:
-            tempdir.cleanup()
-
-    return results
+    return [item for item, _ in prepared]
 
 
-def _play_prepared(prepared: list[tuple[dict, object]], mini: object) -> None:
-    """逐个播放已合成的 WAV；单条失败时记录错误并继续处理后续语句。
+def _play_prepared(prepared: PreparedSpeech, mini: object) -> None:
+    """每句合成完成就播放，单句失败时仍继续等待并播放后续语句。
 
-    Play each synthesized WAV in order, recording individual failures while continuing
-    with later sentences.
+    Play each entry as soon as its synthesis completes and continue with later
+    entries if one fails.
     """
     from piper_tts import play_wav
 
-    for item, wav_path in prepared:
+    for item, resolve in prepared:
+        if resolve is None:
+            continue
+        wav_path = None
         try:
+            wait_started = time.monotonic()
+            wav_path, synthesis_seconds = resolve()
+            item["synthesis_seconds"] = synthesis_seconds
+            item["synthesis_wait_seconds"] = round(time.monotonic() - wait_started, 3)
             play_wav(wav_path, mini)
             item["status"] = "passed"
         except Exception as exc:
             item["status"] = "failed"
             item["error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            if wav_path is not None:
+                wav_path.unlink(missing_ok=True)
+
+
+def speak_many(messages: list[SpeechMessage], mini: object | None = None) -> list[dict]:
+    """按序合成和播放一组句子，并在结束时清理临时文件。
+
+    Synthesize and play a group of sentences in order, then remove the temporary files.
+    """
+    with prepare_speech(messages) as prepared:
+        return play_prepared_speech(prepared, mini)
 
 
 def speak(text: str, voice: dict | None = None, mini: object | None = None) -> dict:

@@ -6,18 +6,19 @@ Run Reachy Mini's staged API, camera, voice, motion, and Wi-Fi self-tests.
 
 from __future__ import annotations
 
-import importlib.util
 import copy
+import importlib.util
 import json
 import os
 import signal
 import sys
 import tempfile
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
 
-from selftest_common import DAEMON_URL
+from selftest_common import DAEMON_URL, announce
 
 SELFTEST_DIR = Path(__file__).resolve().parent
 REPORT_PATH = Path(
@@ -62,7 +63,10 @@ def _finalize_run() -> None:
                     "motor_mode_after": None,
                     "errors": [f"{type(exc).__name__}: {exc}"],
                 }
-            if cleanup_result.get("status") == "passed":
+            if (
+                cleanup_result.get("status") == "passed"
+                or cleanup_result.get("motor_mode_after") == "disabled"
+            ):
                 _POSE_CLEANUP_COMPLETE = True
 
     if cleanup_result is not None and cleanup_result.get("status") != "passed":
@@ -351,9 +355,9 @@ def write_report(report: dict) -> None:
             dir=REPORT_PATH.parent,
             delete=False,
         ) as report_file:
+            temporary_path = Path(report_file.name)
             json.dump(report, report_file, indent=2, ensure_ascii=False)
             report_file.write("\n")
-            temporary_path = Path(report_file.name)
         os.replace(temporary_path, REPORT_PATH)
     finally:
         if temporary_path is not None and temporary_path.exists():
@@ -396,7 +400,10 @@ def _record_motion_cleanup(
             **cleanup_result,
         }
     )
-    if cleanup_result.get("status") == "passed":
+    if (
+        cleanup_result.get("status") == "passed"
+        or cleanup_result.get("motor_mode_after") == "disabled"
+    ):
         _POSE_CLEANUP_COMPLETE = True
 
 
@@ -415,8 +422,8 @@ def _cleanup_startup_pose(startup_result: dict) -> dict:
             "not_required": True,
         }
 
-    previous_cleanup = startup_result.get("startup_cleanup")
-    if previous_cleanup and previous_cleanup.get("status") == "passed":
+    previous_cleanup = startup_result.get("startup_cleanup") or {}
+    if previous_cleanup.get("motor_mode_after") == "disabled":
         return previous_cleanup
 
     try:
@@ -563,19 +570,9 @@ def _run_motion_and_wifi_stages(
                             True,
                             motion_result,
                         )
-                    cleanup_source = {
-                        "motors_may_have_changed": bool(
-                            startup_result.get("motors_may_have_changed")
-                            or motion_result.get("motors_may_have_changed")
-                        ),
-                        "motors_enabled": bool(
-                            startup_result.get("motors_enabled")
-                            or motion_result.get("motors_enabled")
-                        ),
-                    }
                     try:
                         cleanup_result = motion_module.cleanup_motion_test(
-                            mini, cleanup_source
+                            mini, startup_result
                         )
                     except BaseException as cleanup_exc:
                         cleanup_result = {
@@ -646,18 +643,8 @@ def _run_motion_and_wifi_stages(
             append_announcement_check(checks, "Wi-Fi", wifi_result)
 
     if "motion_cleanup" not in details:
-        cleanup_source = {
-            "motors_may_have_changed": bool(
-                startup_result.get("motors_may_have_changed")
-                or (motion_result and motion_result.get("motors_may_have_changed"))
-            ),
-            "motors_enabled": bool(
-                startup_result.get("motors_enabled")
-                or (motion_result and motion_result.get("motors_enabled"))
-            ),
-        }
         try:
-            cleanup_result = _cleanup_startup_pose(cleanup_source)
+            cleanup_result = _cleanup_startup_pose(startup_result)
         except Exception as cleanup_exc:
             cleanup_result = {
                 "status": "failed",
@@ -681,11 +668,11 @@ def _run_motion_and_wifi_stages(
         )
 
 
-def _run_selftest() -> int:
-    """先展开 Reachy 头部，再运行各阶段并写入完整 JSON 自检报告。
+def _run_selftest(resources: ExitStack) -> int:
+    """先展开头部，再运行各阶段并预合成问候语，最后写入 JSON 报告。
 
-    Extend Reachy's head before the API checks, then run each stage and write the
-    complete JSON self-test report.
+    Extend the head, run the stages while preparing greetings, and write the
+    JSON report after cleanup.
     """
     started_at = datetime.now(timezone.utc).isoformat()
     checks: list[dict] = []
@@ -726,7 +713,16 @@ def _run_selftest() -> int:
     )
     startup_check["status"] = startup_result.get("status", "failed")
 
+    greeting_module = None
+    greeting_preparation = None
+    greeting_preparation_error = None
     if startup_result.get("status") == "passed" and startup_result.get("head_extended"):
+        try:
+            greeting_module = load_testitem("greeting")
+            greeting_preparation = resources.enter_context(greeting_module.prepare_greetings())
+            announce("Preparing Piper greetings in the background")
+        except Exception as exc:
+            greeting_preparation_error = f"{type(exc).__name__}: {exc}"
         try:
             api_checks, inventory = load_testitem("api").run_api_test()
             _ACTIVE_RUN["inventory"] = inventory
@@ -777,16 +773,22 @@ def _run_selftest() -> int:
         True,
         camera_result,
     )
+    announce("Camera check finished; announcing its result")
     announce_stage_result("Camera", camera_result, tts)
     camera_check.update(camera_result)
     append_announcement_check(checks, "Camera", camera_result)
 
     greeting_may_run = api_passed and camera_result["status"] == "passed"
     if greeting_may_run:
-        try:
-            greeting_result = load_testitem("greeting").run_greeting_test()
-        except Exception as exc:
-            greeting_result = _failed_stage(f"{type(exc).__name__}: {exc}")
+        if greeting_preparation is None:
+            greeting_result = _failed_stage(
+                greeting_preparation_error or "Piper greeting preparation did not start"
+            )
+        else:
+            try:
+                greeting_result = greeting_module.run_greeting_test(*greeting_preparation)
+            except Exception as exc:
+                greeting_result = _failed_stage(f"{type(exc).__name__}: {exc}")
     else:
         greeting_result = _failed_stage(
             "A required API or camera stage did not pass",
@@ -865,12 +867,13 @@ def main() -> int:
     _POSE_CLEANUP_COMPLETE = False
     _REPORT_WRITTEN = False
     signal.signal(signal.SIGTERM, _handle_termination)
-    try:
-        run_result = _run_selftest()
-    finally:
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        _finalize_run()
+    with ExitStack() as resources:
+        try:
+            run_result = _run_selftest(resources)
+        finally:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            _finalize_run()
     report = _ACTIVE_RUN.get("report") if _ACTIVE_RUN else None
     if isinstance(report, dict):
         print(json.dumps(report, indent=2, ensure_ascii=False))
