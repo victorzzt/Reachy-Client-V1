@@ -65,9 +65,13 @@ The local Host Shell connects to the robot through Hugging Face signaling and We
 
 ## Current scope / 当前实现范围
 
-This first JS version supports Host Shell robot selection, typed messages, and live text chat events. It does not yet port the Python app's local wake-word detection, microphone streaming, assistant audio playback, or robot motion reactions. Use the Python version in [`../chatapp/README.md`](../chatapp/README.md) for those features.
+After selecting a robot, click **Enable robot mic & voice**. The browser then streams Reachy's microphone audio to the backend and plays backend speech through the robot speaker. The click is required to activate the browser audio pipeline. The app uses the robot's WebRTC microphone track; it does not ask for the laptop microphone.
 
-当前 JS 初版支持 Host Shell 机器人选择、文字消息和实时文本聊天事件。Python app 中的本地唤醒词识别、麦克风音频流、助手语音播放和机器人动作尚未移植。如需这些功能，请使用 [Python 版说明](../chatapp/README.md)。
+选择机器人后，点击 **Enable robot mic & voice**。网页会把 Reachy 麦克风音频流发送到后端，并通过机器人扬声器播放后端语音。浏览器音频管线需要这次点击来启动。app 使用机器人的 WebRTC 麦克风轨道，不会请求笔记本电脑麦克风。
+
+The JS version still does not port the Python app's local wake-word detection or robot motion reactions. Use the [Python app guide](../chatapp/README.md) for those features.
+
+JS 版尚未移植 Python app 的本地唤醒词识别和机器人动作反馈。如需这些功能，请使用 [Python app 说明](../chatapp/README.md)。
 
 The backend WebSocket proxy lives in `vite.config.mjs` and is intended for local Vite development. A static Hugging Face deployment would need a separate backend proxy service; publishing these static files alone does not provide that proxy.
 

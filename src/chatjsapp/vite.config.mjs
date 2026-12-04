@@ -7,6 +7,19 @@ import WebSocket, { WebSocketServer } from 'ws';
 const appDir = fileURLToPath(new URL('.', import.meta.url));
 const chatEnvDir = resolve(appDir, '../chat');
 
+function loadChatEnv(mode) {
+  // The host OS or dev shell may set USERNAME and shadow the Cognibot username
+  // in src/chat/.env because Vite gives existing process variables priority.
+  const inheritedUsername = process.env.USERNAME;
+  delete process.env.USERNAME;
+  try {
+    return loadEnv(mode, chatEnvDir, '');
+  } finally {
+    if (inheritedUsername === undefined) delete process.env.USERNAME;
+    else process.env.USERNAME = inheritedUsername;
+  }
+}
+
 function sendJson(socket, payload) {
   if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
 }
@@ -109,6 +122,19 @@ async function connectChatBackend(client, env) {
       if (upstream?.readyState === WebSocket.OPEN) {
         upstream.send(JSON.stringify({ type: 'transcription', data: text, time: Date.now() / 1000 }));
       }
+    } else if (payload?.type === 'audio_data'
+      && typeof payload.data === 'string'
+      && payload.sampleRate === 16000
+      && payload.channels === 1
+      && payload.bitsPerSample === 16
+      && payload.encoding === 'pcm_s16le'
+      && payload.data.length <= 1_400_000) {
+      if (upstream?.readyState === WebSocket.OPEN) upstream.send(JSON.stringify(payload));
+    } else if (payload?.type === 'tts_playback'
+      && payload.data
+      && Number.isInteger(payload.data.responseId)
+      && ['started', 'finished', 'interrupted'].includes(payload.data.state)) {
+      if (upstream?.readyState === WebSocket.OPEN) upstream.send(JSON.stringify(payload));
     } else if (payload?.type === 'end_chat' && upstream?.readyState === WebSocket.OPEN) {
       upstream.send(JSON.stringify({ type: 'end_chat' }));
     } else {
@@ -197,7 +223,6 @@ async function connectChatBackend(client, env) {
           return;
         }
       }
-      if (['audio_chunk', 'cancel_audio', 'stream_status'].includes(payload?.type)) return;
       if (!closed && client.readyState === WebSocket.OPEN) client.send(data.toString());
     });
     upstream.on('error', () => {
@@ -217,7 +242,7 @@ async function connectChatBackend(client, env) {
 }
 
 export default ({ mode }) => {
-  const backendEnv = loadEnv(mode, chatEnvDir, '');
+  const backendEnv = loadChatEnv(mode);
   return {
     plugins: [chatWebSocketProxy(backendEnv)],
     server: { host: '127.0.0.1', port: 5173, strictPort: true },

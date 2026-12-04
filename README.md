@@ -24,7 +24,7 @@ For quick-start steps for the Reachy Mini simulator on Windows and Linux, see th
 
 `src/chatapp/` packages that same chat engine as a Reachy Mini app with an in-app browser chat box and a live mirror of its existing console log. Reachy Mini Control supplies the selected, LAN-connected robot to the app; the page is served on port `8042`. See the [Reachy Chat app guide](src/chatapp/README.md).
 
-`src/chatjsapp/` is the Vite browser version. It uses the Reachy Mini Host Shell to show Hugging Face sign-in and an online robot picker, then provides a text chat page with live backend response logs. Start it locally with `cd src/chatjsapp && npm install && npm run dev`; setup details and current scope are in the [Vite JS app guide](src/chatjsapp/README.md).
+`src/chatjsapp/` is the Vite browser version. It uses the Reachy Mini Host Shell for Hugging Face sign-in and online robot selection, then supports typed chat plus optional Reachy microphone input and speaker playback. Click **Enable robot mic & voice** in the app to activate its browser audio pipeline. Start locally with `cd src/chatjsapp && npm install && npm run dev`; see the [Vite JS app guide](src/chatjsapp/README.md).
 
 For deployment patterns covering browser based JS Spaces and on-robot Python apps, see the bilingual [Reachy Mini Web App deployment guide](docs/reachy-mini-deploy.md).
 

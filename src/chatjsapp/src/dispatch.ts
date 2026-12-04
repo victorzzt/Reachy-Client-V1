@@ -19,6 +19,7 @@ if (embedded) {
       appName: 'Reachy Chat',
       appIconUrl: '/icon.svg',
       appEmoji: '💬',
+      // This app uses the robot's remote mic track; it does not need the user's laptop mic.
       enableMicrophone: false,
       devToken:
         import.meta.env.VITE_HF_TOKEN && import.meta.env.VITE_HF_USERNAME

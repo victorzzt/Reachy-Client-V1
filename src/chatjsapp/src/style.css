@@ -38,6 +38,14 @@ h1 { margin-bottom: 3px; font-size: 24px; letter-spacing: -.035em; }
 .connection-copy strong { font-size: 13px; font-weight: 700; }
 .connection-copy span { color: #818a98; font-size: 12px; }
 .text-button { padding: 8px 4px; color: #476cae; }
+.audio-control { display: flex; align-items: center; gap: 9px; }
+.audio-status { color: #818a98; font-size: 11px; white-space: nowrap; }
+.audio-status.error { color: #b04e4e; }
+.audio-control .text-button:disabled { cursor: progress; opacity: .65; }
+.mic-meter { display: flex; align-items: center; gap: 6px; min-width: 130px; }
+.mic-meter-track { display: block; width: 48px; height: 5px; overflow: hidden; border-radius: 99px; background: #e8ebf0; }
+.mic-meter-fill { display: block; width: 0; height: 100%; border-radius: inherit; background: #59a47a; transition: width .12s linear; }
+.mic-meter-label { color: #929aa6; font-size: 10px; white-space: nowrap; }
 
 .conversation-card { padding: 19px 20px 14px; }
 .conversation-heading { display: flex; align-items: center; justify-content: space-between; padding: 1px 1px 13px; border-bottom: 1px solid #edf0f3; }
@@ -82,6 +90,9 @@ h2 { margin: 0; font-size: 17px; letter-spacing: -.02em; }
   .connection-card { padding: 13px; }
   .connection-copy strong { font-size: 12px; }
   .connection-copy span { font-size: 11px; }
+  .connection-card { flex-wrap: wrap; }
+  .audio-control { width: 100%; justify-content: flex-end; }
+  .mic-meter { min-width: 0; }
   .conversation-card { padding: 15px 13px 12px; }
   .log-window { min-height: 280px; }
 }
