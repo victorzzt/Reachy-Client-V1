@@ -48,27 +48,43 @@ class VoiceInteractionApp:
         self.last_user_speech_at = 0.0
         self.stop_requested = False
         self.command_queue: queue.Queue[str] = queue.Queue()
+        self.web_command_queue: queue.Queue[str] = queue.Queue()
+        self.pending_web_text: deque[str] = deque()
         self._doa_unavailable = False
         if CONVERSATION_TIMEOUT_SECONDS <= 0:
             raise ValueError("CONVERSATION_TIMEOUT_SECONDS must be greater than 0")
 
-    async def run(self) -> None:
+    async def run(
+        self,
+        *,
+        enable_console: bool = True,
+        stop_event: threading.Event | None = None,
+    ) -> None:
         """运行音频主循环，并在退出时关闭会话和动作控制。
 
         Run the audio loop and close the session and motion controller on exit.
         """
-        threading.Thread(
-            target=read_console,
-            args=(self.command_queue,),
-            daemon=True,
-        ).start()
-        print(
-            "Standby: say 'Reachy' to start. Speak naturally for follow-up turns; "
-            "five minutes without speech returns to standby. Ctrl+C or /quit exits."
-        )
+        if enable_console:
+            threading.Thread(
+                target=read_console,
+                args=(self.command_queue,),
+                daemon=True,
+            ).start()
+        if enable_console:
+            print(
+                "Standby: say 'Reachy' to start. Speak naturally for follow-up turns; "
+                "five minutes without speech returns to standby. Ctrl+C or /quit exits."
+            )
+        else:
+            print(
+                "Standby: say 'Reachy' or send a message from the Reachy Chat web app. "
+                "Speak naturally for follow-up turns."
+            )
 
         try:
-            while not self.stop_requested:
+            while not self.stop_requested and not (
+                stop_event is not None and stop_event.is_set()
+            ):
                 await self._handle_console_input()
                 await self._finish_connection_if_ready()
                 await self._check_session_state()
@@ -165,6 +181,7 @@ class VoiceInteractionApp:
         self.session = None
         self.connect_task = None
         self.preroll.clear()
+        self.pending_web_text.clear()
         self.last_user_speech_at = 0.0
         self.sleep_requested.clear()
         self.wakeword.reset()
@@ -203,6 +220,25 @@ class VoiceInteractionApp:
 
         self.last_user_speech_at = time.monotonic()
         self.state = "active"
+        await self._send_pending_web_text()
+
+    def submit_web_text(self, text: str) -> None:
+        """Queue browser text for the existing chat session loop."""
+        self.web_command_queue.put(text)
+
+    async def _send_pending_web_text(self) -> None:
+        """Flush text submitted while the backend conversation was connecting."""
+        if self.session is None:
+            return
+        while self.pending_web_text:
+            text = self.pending_web_text.popleft()
+            if self._handle_sleep_command(text):
+                continue
+            try:
+                await self.session.send_text(text)
+                self._mark_user_speech()
+            except Exception as exc:
+                print(f"\n[backend] Could not send web text: {exc}")
 
     async def _check_session_state(self) -> None:
         """检查后端断开状态及用户静默超时。
@@ -288,7 +324,7 @@ class VoiceInteractionApp:
             try:
                 entry = self.command_queue.get_nowait().strip()
             except queue.Empty:
-                return
+                break
 
             if entry.lower() in {"/q", "/quit", "/exit"}:
                 self.stop_requested = True
@@ -305,6 +341,35 @@ class VoiceInteractionApp:
                     print(f"\n[backend] Could not send typed text: {exc}")
             else:
                 print("\nText input is available after saying 'Reachy'.")
+
+        while True:
+            try:
+                entry = self.web_command_queue.get_nowait().strip()
+            except queue.Empty:
+                return
+
+            if not entry:
+                continue
+            if self.state == "active" and self.session is not None:
+                if self._handle_sleep_command(entry):
+                    continue
+                try:
+                    await self.session.send_text(entry)
+                    self._mark_user_speech()
+                except Exception as exc:
+                    print(f"\n[backend] Could not send web text: {exc}")
+            elif self.state == "connecting":
+                self.pending_web_text.append(entry)
+            elif self.state == "standby":
+                if self._handle_sleep_command(entry):
+                    continue
+                print("\n[web] Starting conversation from browser text...")
+                self.pending_web_text.append(entry)
+                self.state = "connecting"
+                self.motion.start_wake()
+                self.last_user_speech_at = time.monotonic()
+                self.preroll.clear()
+                self.connect_task = asyncio.create_task(self._connect_session())
 
 
 def read_console(commands: queue.Queue[str]) -> None:

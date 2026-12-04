@@ -275,6 +275,12 @@ class BackendConversation:
 
         Forward user-typed text as a backend transcription message.
         """
+        text = text.strip()
+        if not text:
+            return
+        print(f"\nYou: {text}")
+        self.user_messages_seen.add(text)
+        self.on_user_speech()
         await self.backend.send_transcription(text)
 
     async def _listen_backend(self) -> None:

@@ -22,6 +22,8 @@ For each assistant reply, the client randomly plays one of `cheerful1`, `loving1
 
 ## 配置与启动 / Configure and run
 
+The `../chatapp/` Reachy Mini app uses this directory as its chat engine and configuration source. Start the app from Reachy Mini Control to get a browser text box and live view of the same chat log; see the [app guide](../chatapp/README.md).
+
 聊天客户端按职责拆分为多个模块：`main.py` 负责初始化和启动，`config.py` 读取设置，`audio.py` 转换输入和输出音频，`wakeword.py` 在本机检测唤醒词，`intent.py` 在本机识别休息指令，`backend.py` 处理 JWT、WebSocket 协议和语音播放队列，`interaction.py` 管理待机与对话状态，`motion.py` 管理唤醒、回复动作和休眠姿态。
 
 The chat client is split by responsibility: `main.py` initializes and starts the app; `config.py` loads settings; `audio.py` converts input and output audio; `wakeword.py` detects the wake word locally; `intent.py` detects rest commands locally; `backend.py` handles JWT, the WebSocket protocol, and speech playback queue; `interaction.py` manages standby and conversation state; and `motion.py` controls wake, reply actions, and the sleep pose.
