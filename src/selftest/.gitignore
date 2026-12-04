@@ -1,0 +1,11 @@
+/models/*
+!/models/.gitkeep
+/runtime/*
+!/runtime/.gitkeep
+/.runtime-install.*/
+/.runtime-install.lock
+/.runtime-activation.lock
+/.voice-model-install.lock
+/.g2pw-data.lock
+/.voice-download-*/
+/.voice-backup-*/

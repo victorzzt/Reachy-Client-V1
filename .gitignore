@@ -12,6 +12,7 @@
 
 # Local agent files
 /.agent/
+# Keep rules specific to a src subproject in that subproject's own .gitignore.
 
 
 
@@ -25,20 +26,8 @@
 
 
 # --------------------------------------------------------------------------------
-# Auto generated ignore 
+# Generated artifacts (repository-wide)
 # --------------------------------------------------------------------------------
-/src/selftest/models/*
-!/src/selftest/models/.gitkeep
-/src/selftest/runtime/*
-!/src/selftest/runtime/.gitkeep
-/src/selftest/.runtime-install.*/
-/src/selftest/.runtime-install.lock
-/src/selftest/.runtime-activation.lock
-/src/selftest/.voice-model-install.lock
-/src/selftest/.g2pw-data.lock
-/src/selftest/.voice-download-*/
-/src/selftest/.voice-backup-*/
-
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
