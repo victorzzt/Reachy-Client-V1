@@ -4,7 +4,7 @@ At startup, the self-test enables the motors and extends Reachy's head before ch
 
 Each stage lives in a `testitem-<name>.py` file. `selftest.py` runs the stages in order and writes their individual results to the JSON report. Shared Piper synthesis, playback, and English test-result announcements live in `tts.py`; daemon and safety helpers live in `selftest_common.py`.
 
-Piper prepares greeting audio in the background during the API and camera checks. The greeting stage plays each language as soon as its WAV is ready. The report records synthesis and wait times for each greeting. Temporary WAVs are removed after playback. At the end of the run, the self-test sends at most one sleep movement and verifies the SDK's sleep pose and motor state.
+Piper prepares up to two greeting WAVs concurrently during the API and camera checks to reduce pauses before Japanese and Chinese speech. Playback keeps the configured language order. The report records synthesis and wait times and the completion time for each greeting. Each API endpoint and test stage also prints and records its completion time. Temporary WAVs are removed after playback. At the end of the run, the self-test sends at most one sleep movement and verifies the SDK's sleep pose and motor state.
 
 The current robot at `192.168.111.101` runs daemon `1.15.0`. Its OpenAPI document lists endpoints for apps, daemon status and control, camera and media, motors, movement, robot state and IMU, kinematics, audio and volume, Wi-Fi, NFC, Hugging Face authentication, and telemetry. The self-test reports the current GET route inventory from `/openapi.json` so it follows the daemon version installed on the robot.
 
@@ -16,7 +16,7 @@ The API checks use `GET /api/daemon/status`, `GET /api/motors/status`, `GET /api
 
 每个阶段存放于一个 `testitem-<名称>.py` 文件。`selftest.py` 按顺序执行并把每阶段结果写入 JSON 报告；Piper 合成、播放和英语结果播报共用函数放在 `tts.py`，daemon 与安全清理共用函数放在 `selftest_common.py`。
 
-Piper 在检查 API 和相机时于后台合成问候语。问候阶段按配置顺序播放，每条 WAV 就绪后即可播放。报告会记录每条问候语的合成和等待时间，临时 WAV 播完即清理。自检结束时最多发出一次收头指令，并核验 SDK 的睡眠姿态及电机状态。
+Piper 在检查 API 和相机时最多并行合成两条问候语，以减少日语和中文播报前的停顿。问候仍按配置语言顺序播放。报告会记录每条问候语的合成、等待和完成时间。每个 API 接口及测试阶段也会在控制台打印并在报告中记录完成时间。临时 WAV 播完即清理。自检结束时最多发出一次收头指令，并核验 SDK 的睡眠姿态及电机状态。
 
 动作开始前会先加载这三个表情，并确认对应音效文件已缓存；动作角度较小，执行过程中会逐步输出进度。systemd 单元已设为开机运行，因此每次重启都会执行这些动作，请确保机器人头部和天线周围有活动空间。
 

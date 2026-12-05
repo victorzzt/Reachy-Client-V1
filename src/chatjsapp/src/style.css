@@ -42,10 +42,11 @@ h1 { margin-bottom: 3px; font-size: 24px; letter-spacing: -.035em; }
 .audio-status { color: #818a98; font-size: 11px; white-space: nowrap; }
 .audio-status.error { color: #b04e4e; }
 .audio-control .text-button:disabled { cursor: progress; opacity: .65; }
-.mic-meter { display: flex; align-items: center; gap: 6px; min-width: 130px; }
+.mic-meter { display: grid; grid-template-columns: 48px auto; align-items: center; column-gap: 6px; row-gap: 2px; min-width: 155px; }
 .mic-meter-track { display: block; width: 48px; height: 5px; overflow: hidden; border-radius: 99px; background: #e8ebf0; }
 .mic-meter-fill { display: block; width: 0; height: 100%; border-radius: inherit; background: #59a47a; transition: width .12s linear; }
 .mic-meter-label { color: #929aa6; font-size: 10px; white-space: nowrap; }
+.mic-meter-detail { grid-column: 1 / -1; color: #a1a8b3; font-size: 9px; white-space: nowrap; }
 
 .conversation-card { padding: 19px 20px 14px; }
 .conversation-heading { display: flex; align-items: center; justify-content: space-between; padding: 1px 1px 13px; border-bottom: 1px solid #edf0f3; }

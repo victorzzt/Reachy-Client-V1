@@ -1,6 +1,10 @@
 import { connectToHost } from '@pollen-robotics/reachy-mini-sdk/host/embed';
 import micProcessorUrl from './mic-pcm-processor.js?url&no-inline';
+import { isSleepCommand } from './local-intent';
 import './style.css';
+
+declare const __CHAT_CONVERSATION_TIMEOUT_SECONDS__: number;
+declare const __CHAT_SPEECH_RMS_THRESHOLD__: number;
 
 type ChatPayload = {
   type?: string;
@@ -8,6 +12,7 @@ type ChatPayload = {
 };
 
 type HostHandle = Awaited<ReturnType<typeof connectToHost>>;
+type ReachyClient = HostHandle['reachy'];
 type AudioChunk = {
   b64: string;
   responseId: number;
@@ -24,21 +29,52 @@ type PlaybackState = {
   lastSource: AudioBufferSourceNode | null;
   endTime: number;
 };
+type InteractionState = 'standby' | 'waking' | 'active' | 'resting';
+
+const PRE_ROLL_LIMIT = 100;
+const SPEECH_RMS_THRESHOLD = __CHAT_SPEECH_RMS_THRESHOLD__;
+const CONVERSATION_TIMEOUT_MS = __CHAT_CONVERSATION_TIMEOUT_SECONDS__ * 1000;
 
 const root = document.querySelector<HTMLDivElement>('#root');
 const seenUserMessages = new Set<string>();
 let backendSocket: WebSocket | null = null;
 let backendConnected = false;
+let backendErrorMessage: string | null = null;
 let hostHandle: HostHandle | null = null;
+let hostReady = false;
+let interactionState: InteractionState = 'standby';
+let wakeWorker: Worker | null = null;
+let wakeWorkerReady: Promise<void> | null = null;
+let wakeWorkerResolve: (() => void) | null = null;
+let wakeWorkerReject: ((error: Error) => void) | null = null;
+let backendConnectionPromise: Promise<void> | null = null;
+let backendConnectionTimer: number | null = null;
+let backendConnectionResolve: (() => void) | null = null;
+let backendConnectionReject: ((error: Error) => void) | null = null;
+let queuedStandbyFrames: ArrayBuffer[] = [];
+let queuedWakeFrames: ArrayBuffer[] = [];
+let pendingTypedMessages: string[] = [];
+let conversationGeneration = 0;
+let lastUserSpeechAt = 0;
+let inactivityTimer: number | null = null;
+let processedSleepIntents = new Set<string>();
+let restPromise: Promise<void> | null = null;
 let audioContext: AudioContext | null = null;
+let robotMicPlayback: HTMLAudioElement | null = null;
 let robotMicSource: MediaStreamAudioSourceNode | null = null;
 let micProcessor: AudioWorkletNode | null = null;
 let micMutedSink: GainNode | null = null;
 let speakerDestination: MediaStreamAudioDestinationNode | null = null;
+let activeRobotMicTrack: MediaStreamTrack | null = null;
+let audioSessionEvents: AbortController | null = null;
+let micTrackEvents: AbortController | null = null;
+let micStatsTimer: number | null = null;
+let previousMicRtp: RTCInboundRtpStreamStats | null = null;
 let robotAudioEnabled = false;
 let backendListeningAllowed = true;
 let sentMicFrames = 0;
 let lastMicMeterUpdate = 0;
+let peakMicChunkRms = 0;
 let nextAudioStartTime = 0;
 let pendingAudioChunks: AudioChunk[] = [];
 const playbackStates = new Map<number, PlaybackState>();
@@ -57,7 +93,7 @@ function renderShell(): void {
         <div class="brand-copy">
           <p class="eyebrow">POLLEN ROBOTICS · REACHY MINI</p>
           <h1>Reachy Chat</h1>
-          <p class="subtitle">A text window into your Reachy conversation.</p>
+          <p class="subtitle">Say “Reachy” to wake up, or type a message.</p>
         </div>
         <button class="quiet-button" id="clear-log" type="button">Clear log</button>
       </header>
@@ -74,6 +110,7 @@ function renderShell(): void {
           <div class="mic-meter" aria-label="Reachy microphone level">
             <span class="mic-meter-track"><span class="mic-meter-fill" id="mic-meter-fill"></span></span>
             <span class="mic-meter-label" id="mic-meter-label">Mic input waiting</span>
+            <span class="mic-meter-detail" id="mic-meter-detail">WebRTC input waiting</span>
           </div>
           <button class="text-button" id="audio-enable" type="button" hidden>Enable robot mic &amp; voice</button>
         </div>
@@ -91,7 +128,7 @@ function renderShell(): void {
           <div class="empty-state" id="empty-state">
             <span class="empty-icon" aria-hidden="true">✦</span>
             <strong>Your conversation will appear here</strong>
-            <span>Connect a robot, then send a message below.</span>
+            <span>Enable Reachy audio for local wake-word detection, or type a message.</span>
           </div>
         </div>
         <form class="message-form" id="message-form">
@@ -101,14 +138,16 @@ function renderShell(): void {
             <span>Send</span><span aria-hidden="true">↗</span>
           </button>
         </form>
-        <p class="form-hint">Enter to send · Shift + Enter for a new line</p>
+        <p class="form-hint">A message wakes Reachy from standby · Enter to send · Shift + Enter for a new line</p>
       </section>
-      <footer class="app-footer">Enable robot audio for spoken conversation · The app uses Reachy's mic, not your laptop mic.</footer>
+      <footer class="app-footer">Wake-word audio is processed locally in your browser. The app uses Reachy’s mic, not your laptop mic.</footer>
     </main>
   `;
 
   document.querySelector<HTMLButtonElement>('#clear-log')?.addEventListener('click', clearLog);
-  document.querySelector<HTMLButtonElement>('#backend-retry')?.addEventListener('click', connectBackend);
+  document.querySelector<HTMLButtonElement>('#backend-retry')?.addEventListener('click', () => {
+    void connectBackend().catch(() => undefined);
+  });
   document.querySelector<HTMLButtonElement>('#audio-enable')?.addEventListener('click', () => {
     void enableRobotAudio();
   });
@@ -140,7 +179,7 @@ function setConnectionState(state: 'connecting' | 'connected' | 'backend-error' 
   dot.className = `status-dot ${state}`;
   const labels: Record<typeof state, string> = {
     connecting: 'Connecting to Reachy Mini…',
-    connected: 'Robot and chat backend connected',
+    connected: 'Reachy connected',
     'backend-error': 'Chat backend unavailable',
     'robot-error': 'Robot connection failed',
     left: 'Robot session ended',
@@ -150,7 +189,7 @@ function setConnectionState(state: 'connecting' | 'connected' | 'backend-error' 
     state === 'connecting'
       ? 'Waiting for the robot and chat backend.'
       : state === 'connected'
-        ? 'You can send a text message.'
+        ? interactionDescription()
         : state === 'left'
           ? 'Select a robot again from the host window to start another session.'
           : state === 'robot-error'
@@ -158,9 +197,27 @@ function setConnectionState(state: 'connecting' | 'connected' | 'backend-error' 
           : 'Check src/chat/.env, then reconnect the chat backend.'
   );
   if (retry) retry.hidden = state !== 'backend-error';
-  if (audioButton) audioButton.hidden = state !== 'connected';
-  input.disabled = state !== 'connected';
-  send.disabled = state !== 'connected';
+  if (audioButton) audioButton.hidden = !hostReady || state === 'robot-error' || state === 'left';
+  const canUseApp = hostReady && state !== 'robot-error' && state !== 'left';
+  input.disabled = !canUseApp;
+  send.disabled = !canUseApp;
+}
+
+function interactionDescription(): string {
+  if (interactionState === 'waking') return 'Waking Reachy and connecting to the chat backend…';
+  if (interactionState === 'active') return 'Conversation active. Speak or type a message.';
+  if (interactionState === 'resting') return 'Reachy is returning to sleep…';
+  return robotAudioEnabled
+    ? 'Standby. Say “Reachy” to wake. Wake-word audio stays in your browser.'
+    : 'Standby. Enable Reachy audio to use the wake word, or type a message.';
+}
+
+function setInteractionState(state: InteractionState): void {
+  interactionState = state;
+  if (hostReady && document.querySelector<HTMLElement>('#connection-title')?.textContent === 'Reachy connected') {
+    const detail = document.querySelector<HTMLElement>('#connection-detail');
+    if (detail) detail.textContent = interactionDescription();
+  }
 }
 
 function setAudioStatus(message: string, isError = false): void {
@@ -171,7 +228,7 @@ function setAudioStatus(message: string, isError = false): void {
     status.classList.toggle('error', isError);
   }
   if (button) {
-    button.disabled = message === 'Starting robot audio…';
+    button.disabled = message === 'Starting robot audio…' || message === 'Stopping robot audio…';
     button.textContent = robotAudioEnabled ? 'Disable robot audio' : 'Enable robot mic & voice';
   }
 }
@@ -221,7 +278,7 @@ function clearLog(): void {
   const empty = document.createElement('div');
   empty.className = 'empty-state';
   empty.id = 'empty-state';
-  empty.innerHTML = '<span class="empty-icon" aria-hidden="true">✦</span><strong>Your conversation will appear here</strong><span>Connect a robot, then send a message below.</span>';
+  empty.innerHTML = '<span class="empty-icon" aria-hidden="true">✦</span><strong>Your conversation will appear here</strong><span>Enable Reachy audio for local wake-word detection, or type a message.</span>';
   log.append(empty);
   const countLabel = document.querySelector<HTMLElement>('#log-count');
   if (countLabel) countLabel.textContent = '0 messages';
@@ -240,7 +297,6 @@ function sendTtsPlayback(responseId: number, state: 'started' | 'finished' | 'in
 }
 
 function sendRobotMicFrame(buffer: ArrayBuffer): void {
-  const bytes = new Uint8Array(buffer);
   const pcm = new Int16Array(buffer);
   let sumSquares = 0;
   for (const sample of pcm) {
@@ -248,20 +304,58 @@ function sendRobotMicFrame(buffer: ArrayBuffer): void {
     sumSquares += normalized * normalized;
   }
   const rms = pcm.length ? Math.sqrt(sumSquares / pcm.length) : 0;
+  peakMicChunkRms = Math.max(peakMicChunkRms, rms);
+  if (interactionState === 'active' && rms >= SPEECH_RMS_THRESHOLD) lastUserSpeechAt = performance.now();
   const now = performance.now();
   if (now - lastMicMeterUpdate >= 250) {
     const level = document.querySelector<HTMLElement>('#mic-meter-fill');
     const label = document.querySelector<HTMLElement>('#mic-meter-label');
-    if (level) level.style.width = `${Math.min(100, Math.max(rms > 0.001 ? 2 : 0, rms * 500))}%`;
+    const db = 20 * Math.log10(peakMicChunkRms);
+    if (level) level.style.width = `${Math.max(0, (db + 60) / 0.6)}%`;
     if (label) {
-      const route = !backendConnected ? 'backend disconnected' : !backendListeningAllowed ? 'backend paused' : `${sentMicFrames} chunks sent`;
-      label.textContent = `Mic ${Math.round(rms * 100)}% · ${route}`;
+      const route = interactionState === 'standby'
+        ? 'local wake-word standby'
+        : interactionState === 'waking'
+          ? 'buffering while waking'
+          : interactionState === 'resting'
+            ? 'robot resting'
+            : !backendConnected
+              ? 'backend disconnected'
+              : !backendListeningAllowed
+                ? 'backend paused'
+                : `${sentMicFrames} chunks sent`;
+      label.textContent = `Mic ${Number.isFinite(db) ? `${Math.round(db)} dBFS` : 'silent'} · ${route}`;
     }
     lastMicMeterUpdate = now;
+    peakMicChunkRms = 0;
   }
 
+  if (!robotAudioEnabled) return;
+  if (interactionState === 'standby') {
+    queueFrame(queuedStandbyFrames, buffer);
+    if (wakeWorker) {
+      const frame = buffer.slice(0);
+      wakeWorker.postMessage({ type: 'frame', buffer: frame }, [frame]);
+    }
+    return;
+  }
+  if (interactionState === 'waking') {
+    queueFrame(queuedWakeFrames, buffer);
+    return;
+  }
+  if (interactionState !== 'active') return;
+  sendBackendAudioFrame(buffer);
+}
+
+function queueFrame(queue: ArrayBuffer[], buffer: ArrayBuffer): void {
+  queue.push(buffer.slice(0));
+  while (queue.length > PRE_ROLL_LIMIT) queue.shift();
+}
+
+function sendBackendAudioFrame(buffer: ArrayBuffer): void {
   if (!robotAudioEnabled || !backendListeningAllowed || !backendConnected
     || backendSocket?.readyState !== WebSocket.OPEN) return;
+  const bytes = new Uint8Array(buffer);
 
   let binary = '';
   for (let offset = 0; offset < bytes.length; offset += 0x8000) {
@@ -276,6 +370,323 @@ function sendRobotMicFrame(buffer: ArrayBuffer): void {
     encoding: 'pcm_s16le',
   }));
   sentMicFrames += 1;
+}
+
+function setMicDetail(message: string): void {
+  const detail = document.querySelector<HTMLElement>('#mic-meter-detail');
+  if (detail) detail.textContent = message;
+}
+
+function ensureWakeWorker(): Promise<void> {
+  if (wakeWorkerReady) return wakeWorkerReady;
+  const worker = new Worker(new URL('./wakeword-worker.ts', import.meta.url), { type: 'module' });
+  wakeWorker = worker;
+  wakeWorkerReady = new Promise<void>((resolve, reject) => {
+    wakeWorkerResolve = resolve;
+    wakeWorkerReject = reject;
+  });
+  worker.addEventListener('message', (event: MessageEvent<{ type?: string; message?: string }>) => {
+    if (event.data.type === 'ready') {
+      wakeWorkerResolve?.();
+      wakeWorkerResolve = null;
+      wakeWorkerReject = null;
+    } else if (event.data.type === 'wake') {
+      if (interactionState === 'standby') void startConversation(undefined, true);
+    } else if (event.data.type === 'error') {
+      const error = new Error(event.data.message ?? 'Local wake-word inference failed.');
+      failWakeWorker(error);
+    }
+  });
+  worker.addEventListener('error', (event) => {
+    const error = new Error(event.message || 'Could not start local wake-word inference.');
+    failWakeWorker(error);
+  });
+  return wakeWorkerReady;
+}
+
+function failWakeWorker(error: Error): void {
+  wakeWorkerReject?.(error);
+  wakeWorkerReject = null;
+  wakeWorkerResolve = null;
+  wakeWorker?.terminate();
+  wakeWorker = null;
+  wakeWorkerReady = null;
+  appendLog(`[wake word] ${error.message}`);
+  if (robotAudioEnabled) setAudioStatus('Robot audio enabled · wake word unavailable; type to wake', true);
+}
+
+function sendUserMessage(text: string): void {
+  if (!backendConnected || backendSocket?.readyState !== WebSocket.OPEN) return;
+  recordUserText(text);
+  backendSocket.send(JSON.stringify({ type: 'transcription', data: text, time: Date.now() / 1000 }));
+  lastUserSpeechAt = performance.now();
+}
+
+async function putReachyToSleep(reachy: ReachyClient | null, context: string): Promise<void> {
+  if (!reachy) return;
+  try {
+    if (reachy.isAwake()) await reachy.gotoSleep();
+  } catch (error) {
+    appendLog(`[robot] ${context}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  try {
+    reachy.setMotorMode('disabled');
+  } catch (error) {
+    appendLog(`[robot] Could not disable the motors: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+async function startConversation(text?: string, fromWakeWord = false): Promise<void> {
+  if (interactionState === 'resting' && restPromise) await restPromise;
+  if (text && isSleepCommand(text)) {
+    recordUserText(text);
+    await requestRest('Sleep command received.');
+    return;
+  }
+  if (interactionState === 'active') {
+    if (text) sendUserMessage(text);
+    return;
+  }
+  if (interactionState === 'waking') {
+    if (text) pendingTypedMessages.push(text);
+    return;
+  }
+  const reachy = hostHandle?.reachy;
+  if (!reachy) return;
+
+  if (text) pendingTypedMessages.push(text);
+  const generation = ++conversationGeneration;
+  setInteractionState('waking');
+  clearInactivityTimer();
+  if (fromWakeWord) queuedWakeFrames = queuedStandbyFrames.splice(0);
+  else {
+    queuedStandbyFrames = [];
+    queuedWakeFrames = [];
+    wakeWorker?.postMessage({ type: 'reset' });
+  }
+  lastUserSpeechAt = performance.now();
+  processedSleepIntents.clear();
+  appendLog(fromWakeWord ? '[wake word] Reachy detected locally.' : '[robot] Waking for a text message.');
+  setConnectionState('connected');
+
+  try {
+    const backendReady = backendConnected && backendSocket?.readyState === WebSocket.OPEN
+      ? Promise.resolve()
+      : connectBackend();
+    await Promise.all([reachy.wakeUp(), backendReady]);
+    if (generation !== conversationGeneration || interactionState !== 'waking') return;
+
+    setConnectionState('connected');
+    setInteractionState('active');
+    queuedStandbyFrames = [];
+    const bufferedFrames = queuedWakeFrames;
+    queuedWakeFrames = [];
+    for (const frame of bufferedFrames) sendBackendAudioFrame(frame);
+    const messages = pendingTypedMessages;
+    pendingTypedMessages = [];
+    for (const message of messages) sendUserMessage(message);
+    lastUserSpeechAt = performance.now();
+    startInactivityTimer();
+    wakeWorker?.postMessage({ type: 'reset' });
+  } catch (error) {
+    if (generation !== conversationGeneration) return;
+    appendLog(`[chat] Could not start the conversation: ${error instanceof Error ? error.message : String(error)}`);
+    if (backendSocket?.readyState === WebSocket.OPEN) backendSocket.send(JSON.stringify({ type: 'end_chat' }));
+    const failedSocket = backendSocket;
+    backendSocket = null;
+    backendConnected = false;
+    failedSocket?.close();
+    backendConnectionPromise = null;
+    if (backendConnectionTimer !== null) window.clearTimeout(backendConnectionTimer);
+    backendConnectionTimer = null;
+    backendConnectionResolve = null;
+    backendConnectionReject = null;
+    queuedWakeFrames = [];
+    pendingTypedMessages = [];
+    wakeWorker?.postMessage({ type: 'reset' });
+    setInteractionState('standby');
+    if (backendErrorMessage) setConnectionState('backend-error', backendErrorMessage);
+    else setConnectionState('connected');
+    await putReachyToSleep(reachy, 'Could not return to the sleep pose');
+  }
+}
+
+function clearInactivityTimer(): void {
+  if (inactivityTimer !== null) window.clearInterval(inactivityTimer);
+  inactivityTimer = null;
+}
+
+function startInactivityTimer(): void {
+  clearInactivityTimer();
+  inactivityTimer = window.setInterval(() => {
+    if (interactionState === 'active' && performance.now() - lastUserSpeechAt >= CONVERSATION_TIMEOUT_MS) {
+      void requestRest('No speech for five minutes. Reachy is returning to standby.');
+    }
+  }, 1000);
+}
+
+async function requestRest(reason: string): Promise<void> {
+  if (restPromise) return restPromise;
+  if (interactionState === 'standby') {
+    appendLog(`[robot] ${reason}`);
+    return;
+  }
+  const reachy = hostHandle?.reachy;
+  const generation = ++conversationGeneration;
+  setInteractionState('resting');
+  clearInactivityTimer();
+  queuedStandbyFrames = [];
+  queuedWakeFrames = [];
+  pendingTypedMessages = [];
+  appendLog(`[robot] ${reason}`);
+  cancelAudio({});
+  if (backendSocket?.readyState === WebSocket.OPEN) {
+    backendSocket.send(JSON.stringify({ type: 'end_chat' }));
+  }
+  const socket = backendSocket;
+  backendSocket = null;
+  backendConnected = false;
+  backendErrorMessage = null;
+  backendConnectionPromise = null;
+  if (backendConnectionTimer !== null) window.clearTimeout(backendConnectionTimer);
+  backendConnectionTimer = null;
+  backendConnectionResolve = null;
+  backendConnectionReject = null;
+  socket?.close();
+
+  restPromise = Promise.resolve().then(async () => {
+    try {
+      await putReachyToSleep(reachy ?? null, 'Could not complete the sleep motion');
+    } catch (error) {
+      appendLog(`[robot] Sleep transition failed: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      if (generation === conversationGeneration) {
+        setInteractionState('standby');
+        wakeWorker?.postMessage({ type: 'reset' });
+        setConnectionState('connected');
+      }
+      restPromise = null;
+    }
+  });
+  return restPromise;
+}
+
+function handleUserTranscript(text: string): void {
+  recordUserText(text);
+  const normalized = text.normalize('NFKC').trim().toLocaleLowerCase();
+  if (!normalized || processedSleepIntents.has(normalized) || !isSleepCommand(text)) return;
+  processedSleepIntents.add(normalized);
+  void requestRest('Reachy sleep command detected.');
+}
+
+function resetMicMeter(message: string): void {
+  const level = document.querySelector<HTMLElement>('#mic-meter-fill');
+  const label = document.querySelector<HTMLElement>('#mic-meter-label');
+  if (level) level.style.width = '0%';
+  if (label) label.textContent = message;
+  peakMicChunkRms = 0;
+  lastMicMeterUpdate = 0;
+}
+
+async function refreshMicDiagnostics(): Promise<void> {
+  const track = activeRobotMicTrack;
+  if (!track) return;
+  const trackState = track.muted ? 'muted' : track.enabled ? track.readyState : 'disabled';
+  const receiver = hostHandle?.reachy.peerConnection?.getReceivers().find((item) => item.track === track);
+  if (!receiver) {
+    setMicDetail(`WebRTC ${trackState} · receiver unavailable`);
+    return;
+  }
+
+  try {
+    const report = await receiver.getStats();
+    if (activeRobotMicTrack !== track) return;
+    let audio: RTCInboundRtpStreamStats | undefined;
+    report.forEach((stat) => {
+      if (stat.type === 'inbound-rtp' && (stat.kind ?? stat.mediaType) === 'audio') audio = stat;
+    });
+    if (!audio) {
+      setMicDetail(`WebRTC ${trackState} · waiting for audio packets`);
+      return;
+    }
+    const previous = previousMicRtp?.id === audio.id ? previousMicRtp : null;
+    previousMicRtp = audio;
+    const duration = (audio.totalSamplesDuration ?? 0) - (previous?.totalSamplesDuration ?? 0);
+    const energy = (audio.totalAudioEnergy ?? 0) - (previous?.totalAudioEnergy ?? 0);
+    const rms = previous && duration > 0 && energy >= 0 ? Math.sqrt(energy / duration) : audio.audioLevel;
+    const db = rms === undefined ? 'level n/a' : rms === 0 ? 'silent' : `${Math.round(20 * Math.log10(rms))} dBFS`;
+    setMicDetail(`WebRTC ${trackState} · ${audio.packetsReceived ?? 0} RTP packets · ${db}`);
+  } catch {
+    if (activeRobotMicTrack === track) setMicDetail(`WebRTC ${trackState} · statistics unavailable`);
+  }
+}
+
+function bindRobotMicTrack(track: MediaStreamTrack | null): void {
+  if (track?.readyState === 'ended') track = null;
+  if (track === activeRobotMicTrack) return;
+
+  micTrackEvents?.abort();
+  micTrackEvents = null;
+  if (robotMicPlayback) {
+    robotMicPlayback.pause();
+    robotMicPlayback.srcObject = null;
+    robotMicPlayback.remove();
+    robotMicPlayback = null;
+  }
+  robotMicSource?.disconnect();
+  micProcessor?.port.close();
+  micProcessor?.disconnect();
+  robotMicSource = null;
+  micProcessor = null;
+  activeRobotMicTrack = null;
+  previousMicRtp = null;
+  resetMicMeter('Waiting for robot microphone');
+  setMicDetail('WebRTC audio track waiting');
+  if (!track || !audioContext || !micMutedSink) return;
+
+  const stream = new MediaStream([track]);
+  const source = audioContext.createMediaStreamSource(stream);
+  const processor = new AudioWorkletNode(audioContext, 'reachy-mic-pcm', {
+    numberOfInputs: 1,
+    numberOfOutputs: 1,
+    outputChannelCount: [1],
+    channelCountMode: 'max',
+    channelInterpretation: 'discrete',
+  });
+  processor.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
+    if (activeRobotMicTrack === track) sendRobotMicFrame(event.data);
+  };
+  source.connect(processor);
+  processor.connect(micMutedSink);
+  activeRobotMicTrack = track;
+  robotMicSource = source;
+  micProcessor = processor;
+
+  // Keep a native media renderer active for browsers that need one to pull WebRTC audio.
+  const playback = document.createElement('audio');
+  playback.hidden = true;
+  playback.muted = true;
+  playback.autoplay = true;
+  playback.srcObject = stream;
+  requireRoot().append(playback);
+  robotMicPlayback = playback;
+  void playback.play().catch(() => {
+    if (robotMicPlayback === playback) appendLog('[audio] The browser blocked the microphone media element.');
+  });
+
+  micTrackEvents = new AbortController();
+  const options = { signal: micTrackEvents.signal };
+  track.addEventListener('ended', () => bindRobotMicTrack(null), options);
+  track.addEventListener('mute', () => { void refreshMicDiagnostics(); }, options);
+  track.addEventListener('unmute', () => { void refreshMicDiagnostics(); }, options);
+  void refreshMicDiagnostics();
+}
+
+function currentRobotMicTrack(handle: HostHandle): MediaStreamTrack | null {
+  const receiverTracks = handle.reachy.peerConnection?.getReceivers().map((receiver) => receiver.track);
+  const candidates = [handle.reachy.robotAudioTrack, ...(handle.media.robotStream?.getAudioTracks() ?? [])];
+  return candidates.find((track) => track?.readyState === 'live'
+    && (!receiverTracks || receiverTracks.includes(track))) ?? null;
 }
 
 function updatePlaybackCursor(): void {
@@ -398,52 +809,59 @@ async function enableRobotAudio(): Promise<void> {
     await stopRobotAudio();
     return;
   }
-  if (!hostHandle || !backendConnected) return;
+  const handle = hostHandle;
+  if (!handle) return;
   setAudioStatus('Starting robot audio…');
 
+  let context: AudioContext | null = null;
   try {
-    audioContext = new AudioContext();
-    await audioContext.resume();
-    await audioContext.audioWorklet.addModule(micProcessorUrl);
+    await ensureWakeWorker();
+    context = new AudioContext();
+    audioContext = context;
+    await context.resume();
+    await context.audioWorklet.addModule(micProcessorUrl);
+    if (audioContext !== context) return;
 
-    const robotStream = hostHandle.media.robotStream;
-    const robotMicTrack = robotStream?.getAudioTracks()[0] ?? hostHandle.reachy.robotAudioTrack;
-    if (!robotMicTrack) throw new Error('Reachy Mini did not provide a microphone audio track.');
-    robotMicTrack.addEventListener('mute', () => appendLog('[audio] Reachy microphone track is muted.'));
-    robotMicTrack.addEventListener('unmute', () => appendLog('[audio] Reachy microphone track resumed.'));
-    robotMicTrack.addEventListener('ended', () => appendLog('[audio] Reachy microphone track ended.'));
-
-    robotMicSource = audioContext.createMediaStreamSource(new MediaStream([robotMicTrack]));
-    micProcessor = new AudioWorkletNode(audioContext, 'reachy-mic-pcm', {
-      numberOfInputs: 1,
-      numberOfOutputs: 1,
-      channelCount: 1,
-      channelCountMode: 'explicit',
-      outputChannelCount: [1],
-    });
-    micProcessor.port.onmessage = (event: MessageEvent<ArrayBuffer>) => sendRobotMicFrame(event.data);
-    micMutedSink = audioContext.createGain();
+    micMutedSink = context.createGain();
     micMutedSink.gain.value = 0;
-    robotMicSource.connect(micProcessor);
-    micProcessor.connect(micMutedSink);
-    micMutedSink.connect(audioContext.destination);
+    micMutedSink.connect(context.destination);
 
-    speakerDestination = audioContext.createMediaStreamDestination();
-    const speakerTrack = speakerDestination.stream.getAudioTracks()[0];
-    const speakerSupported = await hostHandle.reachy.setOutgoingAudioTrack(speakerTrack);
-    robotAudioEnabled = true;
-    setConnectionState('connected');
-    setAudioStatus(speakerSupported
-      ? 'Robot mic + speaker audio enabled'
-      : 'Robot mic enabled; this robot has no speaker audio channel', !speakerSupported);
     sentMicFrames = 0;
-    lastMicMeterUpdate = 0;
-    appendLog('[audio] Streaming Reachy Mini microphone audio to the chat backend.');
+    resetMicMeter('Waiting for robot microphone');
+    setMicDetail('WebRTC audio track waiting');
+    audioSessionEvents = new AbortController();
+    const options = { signal: audioSessionEvents.signal };
+    const updateMicTrack = () => {
+      try {
+        bindRobotMicTrack(currentRobotMicTrack(handle));
+      } catch (error) {
+        setMicDetail('Could not attach the robot microphone');
+        appendLog(`[audio] ${error instanceof Error ? error.message : String(error)}`);
+      }
+    };
+    handle.reachy.addEventListener('audioTrack', updateMicTrack, options);
+    handle.reachy.addEventListener('sessionReconnecting', () => bindRobotMicTrack(null), options);
+    handle.reachy.addEventListener('sessionReconnected', updateMicTrack, options);
+    handle.reachy.addEventListener('sessionStopped', () => bindRobotMicTrack(null), options);
+    updateMicTrack();
+
+    speakerDestination = context.createMediaStreamDestination();
+    const speakerTrack = speakerDestination.stream.getAudioTracks()[0];
+    const speakerSupported = await handle.reachy.setOutgoingAudioTrack(speakerTrack);
+    if (audioContext !== context) return;
+    robotAudioEnabled = true;
+    if (backendErrorMessage) setConnectionState('backend-error', backendErrorMessage);
+    else setConnectionState('connected');
+    setAudioStatus(speakerSupported
+      ? 'Robot audio enabled · local wake word ready'
+      : 'Robot mic enabled · local wake word ready; speaker unavailable', !speakerSupported);
+    micStatsTimer = window.setInterval(() => { void refreshMicDiagnostics(); }, 1000);
 
     const queued = pendingAudioChunks;
     pendingAudioChunks = [];
     for (const chunk of queued) playAudioChunk(chunk);
   } catch (error) {
+    if (context && audioContext !== context) return;
     await stopRobotAudio();
     const message = error instanceof Error ? error.message : String(error);
     setAudioStatus(`Could not enable robot audio: ${message}`, true);
@@ -452,7 +870,18 @@ async function enableRobotAudio(): Promise<void> {
 }
 
 async function stopRobotAudio(): Promise<void> {
+  setAudioStatus('Stopping robot audio…');
   robotAudioEnabled = false;
+  queuedStandbyFrames = [];
+  if (interactionState === 'waking') queuedWakeFrames = [];
+  wakeWorker?.postMessage({ type: 'reset' });
+  if (micStatsTimer !== null) window.clearInterval(micStatsTimer);
+  micStatsTimer = null;
+  audioSessionEvents?.abort();
+  audioSessionEvents = null;
+  bindRobotMicTrack(null);
+  resetMicMeter('Mic input waiting');
+  setMicDetail('WebRTC input waiting');
   for (const [responseId, state] of playbackStates) {
     state.cancelled = true;
     for (const source of state.sources) {
@@ -464,37 +893,46 @@ async function stopRobotAudio(): Promise<void> {
   pendingAudioChunks = [];
   nextAudioStartTime = 0;
 
-  try { robotMicSource?.disconnect(); } catch { /* Already disconnected. */ }
-  try { micProcessor?.disconnect(); } catch { /* Already disconnected. */ }
   try { micMutedSink?.disconnect(); } catch { /* Already disconnected. */ }
-  try { await hostHandle?.reachy.setOutgoingAudioTrack(null); } catch { /* Session may already be closing. */ }
-  speakerDestination?.stream.getTracks().forEach((track) => track.stop());
   const context = audioContext;
   audioContext = null;
-  robotMicSource = null;
-  micProcessor = null;
+  speakerDestination?.stream.getTracks().forEach((track) => track.stop());
   micMutedSink = null;
   speakerDestination = null;
+  try { await hostHandle?.reachy.setOutgoingAudioTrack(null); } catch { /* Session may already be closing. */ }
   if (context && context.state !== 'closed') await context.close();
   setAudioStatus('Robot audio off');
-  setConnectionState(backendConnected ? 'connected' : 'backend-error');
+  if (!hostReady) setConnectionState('robot-error');
+  else if (backendErrorMessage) setConnectionState('backend-error', backendErrorMessage);
+  else setConnectionState('connected');
 }
 
 function handleBackendMessage(payload: ChatPayload): void {
   const { type, data } = payload;
   if (type === 'proxy_status' && data === 'connected') {
     backendConnected = true;
+    backendErrorMessage = null;
     setConnectionState('connected');
+    backendConnectionResolve?.();
+    backendConnectionResolve = null;
+    backendConnectionReject = null;
+    backendConnectionPromise = null;
     appendLog('[backend] Connected to chat backend.');
   } else if (type === 'proxy_error') {
     backendConnected = false;
-    setConnectionState('backend-error', typeof data === 'string' ? data : undefined);
-    appendLog(`[backend] ${typeof data === 'string' ? data : 'Connection failed.'}`);
+    const message = typeof data === 'string' ? data : 'Connection failed.';
+    backendErrorMessage = message;
+    setConnectionState('backend-error', message);
+    backendConnectionReject?.(new Error(message));
+    backendConnectionResolve = null;
+    backendConnectionReject = null;
+    backendConnectionPromise = null;
+    appendLog(`[backend] ${message}`);
   } else if (type === 'user_utt' && typeof data === 'string') {
-    recordUserText(data);
+    handleUserTranscript(data);
   } else if (type === 'message' && typeof data === 'object' && data !== null) {
     const message = data as { role?: unknown; content?: unknown };
-    if (message.role === 'user' && typeof message.content === 'string') recordUserText(message.content);
+    if (message.role === 'user' && typeof message.content === 'string') handleUserTranscript(message.content);
   } else if (type === 'audio_chunk') {
     receiveAudioChunk(data);
   } else if (type === 'cancel_audio') {
@@ -515,16 +953,50 @@ function handleBackendMessage(payload: ChatPayload): void {
     appendLog(`[robot action] ${String(action.kind ?? 'action')}: ${String(action.value ?? '')}`);
   } else if (type === 'chat_ended') {
     appendLog('[backend] The backend ended this conversation.');
+    if (interactionState === 'active') void requestRest('Backend ended the conversation.');
   }
 }
 
-function connectBackend(): void {
+function connectBackend(): Promise<void> {
+  if (backendConnected && backendSocket?.readyState === WebSocket.OPEN) return Promise.resolve();
+  if (backendConnectionPromise) return backendConnectionPromise;
   backendSocket?.close();
   backendConnected = false;
   backendListeningAllowed = true;
   cancelledResponseIds.clear();
   pendingAudioChunks = [];
   setConnectionState('connecting', 'Signing in to the chat backend…');
+
+  let resolveConnection!: () => void;
+  let rejectConnection!: (error: Error) => void;
+  const connectionPromise = new Promise<void>((resolve, reject) => {
+    resolveConnection = resolve;
+    rejectConnection = reject;
+  });
+  backendConnectionPromise = connectionPromise;
+  backendConnectionResolve = () => {
+    if (backendConnectionTimer !== null) window.clearTimeout(backendConnectionTimer);
+    backendConnectionTimer = null;
+    backendConnectionResolve = null;
+    backendConnectionReject = null;
+    backendConnectionPromise = null;
+    resolveConnection();
+  };
+  backendConnectionReject = (error) => {
+    if (backendConnectionTimer !== null) window.clearTimeout(backendConnectionTimer);
+    backendConnectionTimer = null;
+    backendConnectionResolve = null;
+    backendConnectionReject = null;
+    backendConnectionPromise = null;
+    rejectConnection(error);
+  };
+  backendConnectionTimer = window.setTimeout(() => {
+    const error = new Error('Timed out while connecting to the chat backend.');
+    backendErrorMessage = error.message;
+    setConnectionState('backend-error', error.message);
+    backendConnectionReject?.(error);
+    backendSocket?.close();
+  }, 20_000);
 
   const scheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const socket = new WebSocket(`${scheme}//${window.location.host}/chat-ws`);
@@ -542,27 +1014,33 @@ function connectBackend(): void {
   });
   socket.addEventListener('error', () => {
     backendConnected = false;
-    setConnectionState('backend-error');
+    const error = new Error('Could not connect to the chat backend.');
+    backendErrorMessage = error.message;
+    setConnectionState('backend-error', error.message);
+    backendConnectionReject?.(error);
   });
   socket.addEventListener('close', () => {
     if (backendSocket !== socket) return;
     backendConnected = false;
-    if (hostHandle) setConnectionState('backend-error', 'The chat connection closed. You can reconnect.');
+    const error = new Error('The chat connection closed. You can reconnect.');
+    backendErrorMessage = error.message;
+    if (hostHandle) setConnectionState('backend-error', error.message);
+    backendConnectionReject?.(error);
   });
+  return connectionPromise;
 }
 
 function submitMessage(event: SubmitEvent): void {
   event.preventDefault();
   const input = document.querySelector<HTMLTextAreaElement>('#message-input');
-  if (!input || !backendConnected || backendSocket?.readyState !== WebSocket.OPEN) return;
+  if (!input || !hostReady) return;
   const text = input.value.trim();
   if (!text || text.length > 4000) return;
 
-  recordUserText(text);
-  backendSocket.send(JSON.stringify({ type: 'transcription', data: text, time: Date.now() / 1000 }));
   input.value = '';
   input.style.height = 'auto';
   input.focus();
+  void startConversation(text);
 }
 
 export async function bootEmbed(): Promise<void> {
@@ -570,9 +1048,14 @@ export async function bootEmbed(): Promise<void> {
   setConnectionState('connecting');
   try {
     hostHandle = await connectToHost();
-    setConnectionState('connecting', `Connected as ${hostHandle.userName ?? 'Hugging Face user'}; starting chat…`);
+    const connectedHost = hostHandle;
+    setConnectionState('connected', `Connected as ${hostHandle.userName ?? 'Hugging Face user'}; preparing local wake-word standby…`);
     appendLog(`[robot] Connected to Reachy Mini${hostHandle.hostName ? ` via ${hostHandle.hostName}` : ''}.`);
+    setInteractionState('standby');
     hostHandle.onLeave(async () => {
+      conversationGeneration += 1;
+      clearInactivityTimer();
+      backendConnectionReject?.(new Error('Robot session ended.'));
       await stopRobotAudio();
       if (backendSocket?.readyState === WebSocket.OPEN) {
         backendSocket.send(JSON.stringify({ type: 'end_chat' }));
@@ -580,10 +1063,19 @@ export async function bootEmbed(): Promise<void> {
       backendSocket?.close();
       backendSocket = null;
       backendConnected = false;
+      backendErrorMessage = null;
+      hostReady = false;
       hostHandle = null;
+      wakeWorker?.terminate();
+      wakeWorker = null;
+      wakeWorkerReady = null;
       setConnectionState('left');
     });
-    connectBackend();
+    await putReachyToSleep(connectedHost.reachy, 'Could not enter standby pose');
+    if (hostHandle !== connectedHost) return;
+    hostReady = true;
+    setConnectionState('connected');
+    void connectBackend().catch(() => undefined);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     setConnectionState('robot-error', `Robot connection did not start: ${message}`);

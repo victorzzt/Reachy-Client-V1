@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -97,6 +98,18 @@ def announce(message: str) -> None:
     print(f"[selftest] {message}", flush=True)
 
 
+def record_test_completion(name: str, result: dict) -> str:
+    """记录测试完成的本地时间，并输出到 SSH/systemd 控制台日志。
+
+    Record the local completion time and print it to the SSH/systemd console log.
+    """
+    completed_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    result["completed_at"] = completed_at
+    status = str(result.get("status", "unknown")).upper()
+    announce(f"{name} test {status} at {completed_at}")
+    return completed_at
+
+
 def check_endpoint(name: str, path: str, required: bool) -> tuple[dict, object | None]:
     """检查单个接口，并将必需接口失败与可选接口告警区分开。
 
@@ -108,14 +121,13 @@ def check_endpoint(name: str, path: str, required: bool) -> tuple[dict, object |
         "required": required,
         "status": "passed",
     }
+    body = None
     try:
         http_status, body = get_json(path)
         result["http_status"] = http_status
         if not 200 <= http_status < 300:
             result["status"] = "failed" if required else "warning"
             result["detail"] = f"Unexpected HTTP status {http_status}"
-            return result, body
-        return result, body
     except HTTPError as exc:
         result["http_status"] = exc.code
         result["status"] = "failed" if required else "warning"
@@ -123,7 +135,7 @@ def check_endpoint(name: str, path: str, required: bool) -> tuple[dict, object |
     except (URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
         result["status"] = "failed" if required else "warning"
         result["detail"] = f"{type(exc).__name__}: {exc}"
-    return result, None
+    return result, body
 
 
 def set_global_motor_mode_disabled() -> str:

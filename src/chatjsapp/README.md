@@ -65,13 +65,21 @@ The local Host Shell connects to the robot through Hugging Face signaling and We
 
 ## Current scope / 当前实现范围
 
-After selecting a robot, click **Enable robot mic & voice**. The browser then streams Reachy's microphone audio to the backend and plays backend speech through the robot speaker. The click is required to activate the browser audio pipeline. The app uses the robot's WebRTC microphone track; it does not ask for the laptop microphone.
+After selecting a robot, click **Enable robot mic & voice**. The browser uses Reachy's WebRTC microphone track and loads the Python app's three ONNX files into a local ONNX Runtime Web worker. While the app is in standby, audio is used only for local wake-word detection and is not sent to the chat backend. Say **“Reachy”** to wake the robot and start a voice conversation. The browser click is required to activate the audio pipeline; the app does not ask for the laptop microphone.
 
-选择机器人后，点击 **Enable robot mic & voice**。网页会把 Reachy 麦克风音频流发送到后端，并通过机器人扬声器播放后端语音。浏览器音频管线需要这次点击来启动。app 使用机器人的 WebRTC 麦克风轨道，不会请求笔记本电脑麦克风。
+选择机器人后，点击 **Enable robot mic & voice**。网页会使用 Reachy 的 WebRTC 麦克风轨道，并在本地 ONNX Runtime Web worker 中加载 Python app 使用的三个 ONNX 模型。待机时音频只用于本地唤醒词识别，不会发送到聊天后端。说 **“Reachy”** 可唤醒机器人并开始语音对话。浏览器音频管线需要点击按钮才能启动；app 不会请求笔记本电脑麦克风。
 
-The JS version still does not port the Python app's local wake-word detection or robot motion reactions. Use the [Python app guide](../chatapp/README.md) for those features.
+The detector uses the same Reachy ONNX model, a 0.5 score threshold, and two consecutive hits as `src/chat/wakeword.py`. During connection and wake-up it buffers up to 100 1024-sample frames (about 6.4 seconds) to preserve the phrase after the wake word. A 300-second period without detected speech returns the robot to sleep. In an active conversation, a sleep request must include the wake word, for example **“Reachy, go to sleep”** or **“瑞奇，休息一下”**. Typing any message while in standby also wakes the robot and starts a conversation.
 
-JS 版尚未移植 Python app 的本地唤醒词识别和机器人动作反馈。如需这些功能，请使用 [Python app 说明](../chatapp/README.md)。
+识别逻辑与 `src/chat/wakeword.py` 一致：复用 Reachy ONNX 模型、0.5 分数阈值和连续两次命中。连接及唤醒期间最多缓存 100 个 1024 采样音频块（约 6.4 秒），以保留唤醒词之后的语音。连续 300 秒未检测到语音后，机器人会返回休眠状态。活动对话中的休眠指令必须包含唤醒词，例如 **“Reachy, go to sleep”** 或 **“瑞奇，休息一下”**。待机时输入任何文本也会唤醒机器人并开始对话。
+
+The app reads `WAKEWORD_THRESHOLD`, `WAKEWORD_REQUIRED_HITS`, `SPEECH_RMS_THRESHOLD`, and `CONVERSATION_TIMEOUT_SECONDS` from `src/chat/.env`, using the same defaults as the Python chat app when an entry is absent.
+
+如果 `src/chat/.env` 中配置了 `WAKEWORD_THRESHOLD`、`WAKEWORD_REQUIRED_HITS`、`SPEECH_RMS_THRESHOLD` 或 `CONVERSATION_TIMEOUT_SECONDS`，app 会读取这些值；未配置时使用与 Python chat app 相同的默认值。
+
+Wake-word recognition runs on the browser's WebAssembly CPU provider and does not require a Python sidecar. The first audio enable downloads the bundled model and runtime assets from the local Vite server; after that, inference runs locally in the browser worker.
+
+唤醒词识别通过浏览器 WebAssembly CPU provider 运行，不需要额外启动 Python sidecar。首次启用音频时，浏览器会从本地 Vite 服务加载打包的模型和运行时文件；之后推理在浏览器 worker 中本地运行。
 
 The backend WebSocket proxy lives in `vite.config.mjs` and is intended for local Vite development. A static Hugging Face deployment would need a separate backend proxy service; publishing these static files alone does not provide that proxy.
 

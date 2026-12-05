@@ -20,6 +20,21 @@ function loadChatEnv(mode) {
   }
 }
 
+function positiveSetting(value, fallback) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function wakewordThreshold(value) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 && parsed <= 1 ? parsed : 0.5;
+}
+
+function requiredWakewordHits(value) {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : 2;
+}
+
 function sendJson(socket, payload) {
   if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
 }
@@ -244,6 +259,12 @@ async function connectChatBackend(client, env) {
 export default ({ mode }) => {
   const backendEnv = loadChatEnv(mode);
   return {
+    define: {
+      __CHAT_CONVERSATION_TIMEOUT_SECONDS__: JSON.stringify(positiveSetting(backendEnv.CONVERSATION_TIMEOUT_SECONDS, 300)),
+      __CHAT_SPEECH_RMS_THRESHOLD__: JSON.stringify(positiveSetting(backendEnv.SPEECH_RMS_THRESHOLD, 0.015)),
+      __CHAT_WAKEWORD_THRESHOLD__: JSON.stringify(wakewordThreshold(backendEnv.WAKEWORD_THRESHOLD)),
+      __CHAT_WAKEWORD_REQUIRED_HITS__: JSON.stringify(requiredWakewordHits(backendEnv.WAKEWORD_REQUIRED_HITS)),
+    },
     plugins: [chatWebSocketProxy(backendEnv)],
     server: { host: '127.0.0.1', port: 5173, strictPort: true },
   };

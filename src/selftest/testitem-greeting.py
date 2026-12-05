@@ -54,6 +54,9 @@ def run_greeting_test(speech_plan: dict, prepared: PreparedSpeech) -> dict:
                 "text": speech["text"],
             }
             result["speeches"].append(speech_result)
+        for speech_result, (prepared_item, _) in zip(result["speeches"], prepared):
+            prepared_item["language"] = speech_result["language"]
+            prepared_item["voice"] = speech_result["voice"]
         announce("Playing Piper greetings as their audio becomes ready")
         speech_results = play_prepared_speech(prepared)
         for speech_result, tts_result in zip(result["speeches"], speech_results):

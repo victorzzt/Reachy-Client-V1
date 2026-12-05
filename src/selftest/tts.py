@@ -17,6 +17,7 @@ from typing import Callable, Iterator
 _VOLUME_CONFIRMED = False
 SpeechMessage = str | tuple[str, dict]
 PreparedSpeech = list[tuple[dict, Callable[[], tuple[Path, float]] | None]]
+GREETING_SYNTHESIS_WORKERS = 2
 
 
 def set_speaker_volume_to_max() -> int:
@@ -77,10 +78,10 @@ def _prepare_wav(text: str, voice: dict, path: Path) -> tuple[Path, float]:
 def prepare_speech(
     messages: list[SpeechMessage], *, background: bool = False
 ) -> Iterator[PreparedSpeech]:
-    """准备逐条合成任务和临时目录，可选用单一后台线程提早合成。
+    """准备逐条合成任务和临时目录，可选用有并发上限的后台线程池提早合成。
 
     Prepare ordered synthesis tasks and their temporary directory, with the
-    option to start synthesis early on a single background worker.
+    option to start synthesis early on a bounded background worker pool.
     """
     needs_default_voice = any(isinstance(item, str) for item in messages)
     default_voice = _english_voice() if needs_default_voice else None
@@ -90,7 +91,10 @@ def prepare_speech(
         )
         worker = None
         if background:
-            worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="selftest-piper")
+            worker = ThreadPoolExecutor(
+                max_workers=GREETING_SYNTHESIS_WORKERS,
+                thread_name_prefix="selftest-piper",
+            )
             resources.callback(worker.shutdown, wait=True, cancel_futures=True)
         prepared: PreparedSpeech = []
         for index, message in enumerate(messages):
@@ -149,6 +153,7 @@ def _play_prepared(prepared: PreparedSpeech, mini: object) -> None:
     entries if one fails.
     """
     from piper_tts import play_wav
+    from selftest_common import record_test_completion
 
     for item, resolve in prepared:
         if resolve is None:
@@ -167,6 +172,9 @@ def _play_prepared(prepared: PreparedSpeech, mini: object) -> None:
         finally:
             if wav_path is not None:
                 wav_path.unlink(missing_ok=True)
+        language = item.get("language")
+        if language:
+            record_test_completion(f"{language} greeting", item)
 
 
 def speak_many(messages: list[SpeechMessage], mini: object | None = None) -> list[dict]:

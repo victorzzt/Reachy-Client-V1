@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
 
-from selftest_common import DAEMON_URL, announce
+from selftest_common import DAEMON_URL, announce, record_test_completion
 
 SELFTEST_DIR = Path(__file__).resolve().parent
 REPORT_PATH = Path(
@@ -114,14 +114,17 @@ def _finalize_run() -> None:
             else:
                 startup_check.update(_ACTIVE_POSE_STATE)
         if not any(check.get("name") == "selftest_interrupted" for check in checks):
-            checks.append(
+            append_check(
+                checks,
+                "selftest_interrupted",
+                "selftest.py shutdown handler",
+                True,
                 {
-                    "name": "selftest_interrupted",
-                    "path": "selftest.py shutdown handler",
-                    "required": True,
                     "status": "failed",
-                    "errors": ["Self-test stopped before its normal report was written"],
-                }
+                    "errors": [
+                        "Self-test stopped before its normal report was written"
+                    ],
+                },
             )
         report = {
             "started_at": _ACTIVE_RUN["started_at"],
@@ -279,6 +282,7 @@ def append_check(
     Add a stage result to the checks and return its report entry for cleanup updates.
     """
     check = {"name": name, "path": path, "required": required, **result}
+    record_test_completion(name.replace("_", " "), check)
     checks.append(check)
     return check
 
@@ -392,13 +396,12 @@ def _record_motion_cleanup(
     details["motion_cleanup"] = cleanup_result
     motion_result["cleanup"] = cleanup_result
     motion_check["cleanup"] = cleanup_result
-    checks.append(
-        {
-            "name": "motor_cleanup",
-            "path": "ReachyMini.goto_sleep/disable_motors",
-            "required": True,
-            **cleanup_result,
-        }
+    append_check(
+        checks,
+        "motor_cleanup",
+        "ReachyMini.goto_sleep/disable_motors",
+        True,
+        cleanup_result,
     )
     if (
         cleanup_result.get("status") == "passed"

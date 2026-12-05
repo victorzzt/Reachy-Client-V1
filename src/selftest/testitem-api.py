@@ -5,7 +5,7 @@ Stage one reads the Reachy daemon OpenAPI inventory and checks its key endpoints
 
 from __future__ import annotations
 
-from selftest_common import check_endpoint
+from selftest_common import check_endpoint, record_test_completion
 
 
 READ_ONLY_ENDPOINTS = (
@@ -82,17 +82,17 @@ def run_api_test() -> tuple[list[dict], dict | None]:
     inventory_result, specification = check_endpoint(
         "openapi_inventory", "/openapi.json", required=True
     )
-    checks.append(inventory_result)
     if inventory_result["status"] == "passed":
         try:
             inventory = inventory_api(specification)
         except (AttributeError, ValueError) as exc:
             inventory_result["status"] = "failed"
             inventory_result["detail"] = str(exc)
+    record_test_completion("openapi inventory", inventory_result)
+    checks.append(inventory_result)
 
     for name, path, required in READ_ONLY_ENDPOINTS:
         result, body = check_endpoint(name, path, required)
-        checks.append(result)
         if name == "daemon_status" and isinstance(body, dict):
             backend = body.get("backend_status") or {}
             result["daemon_state"] = body.get("state")
@@ -104,5 +104,7 @@ def run_api_test() -> tuple[list[dict], dict | None]:
                 result["detail"] = "Reachy daemon is not running and ready"
         elif name == "motor_status" and isinstance(body, dict):
             result["motor_mode"] = body.get("mode")
+        record_test_completion(name.replace("_", " "), result)
+        checks.append(result)
 
     return checks, inventory
