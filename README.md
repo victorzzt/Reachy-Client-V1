@@ -26,6 +26,47 @@ For quick-start steps for the Reachy Mini simulator on Windows and Linux, see th
 
 `src/chatjsapp/` is the Vite browser version. It uses the Reachy Mini Host Shell for Hugging Face sign-in and online robot selection, then supports typed chat plus optional Reachy microphone input and speaker playback. Click **Enable robot mic & voice** in the app to activate its browser audio pipeline. Start locally with `cd src/chatjsapp && npm install && npm run dev`; see the [Vite JS app guide](src/chatjsapp/README.md).
 
+## Webapp 与 chat 后端连接 / Webapp-to-chat connections
+
+本仓库有两种网页聊天入口，但它们连接聊天后端的方式不同。Python Reachy app 在进程内调用 `src/chat/` 的 Python 聊天引擎；Vite JS app 则由 Node.js/Vite 服务端代理到 Cognibot chat backend，不会启动 `src/chat/main.py`。两者都从 chat 目录下的 `.env` 读取后端配置：本机仓库路径为 `src/chat/.env`，部署到 Reachy 后 Python app 使用 `~/apps/chat/.env`；本地 Vite 服务读取仓库中的 `src/chat/.env`。
+
+This repository has two browser chat interfaces, and they reach the chat backend differently. The Python Reachy app calls the Python engine in `src/chat/` in-process. The Vite JS app uses its Node.js/Vite server as a proxy to the Cognibot chat backend; it does not start `src/chat/main.py`. Both read backend settings from a `.env` file in the chat directory: `src/chat/.env` in the repository, or `~/apps/chat/.env` for the deployed Python app on Reachy. Local Vite development reads the repository's `src/chat/.env`.
+
+```mermaid
+flowchart LR
+  subgraph py["Python Reachy app · 8042 / Python Webapp"]
+    pyui["Browser / 浏览器"]
+    pyapi["FastAPI routes / API"]
+    pyengine["src/chat Python engine<br/>VoiceInteractionApp + BackendClient"]
+    pyui -->|"POST /api/send · text"| pyapi
+    pyapi -->|"submit_web_text()"| pyengine
+    pyapi -->|"SSE /api/events · live log"| pyui
+  end
+
+  subgraph js["Vite JS app · 5173 / JS Webapp"]
+    jsui["Browser / 浏览器"]
+    vite["Node.js + Vite<br/>local proxy / 本地代理"]
+    jsui -->|"WebSocket /chat-ws · text/audio"| vite
+    vite -->|"llm_response · audio_chunk · status"| jsui
+  end
+
+  backend["Cognibot chat backend / 聊天后端"]
+  pyengine <-->|"HTTPS JWT login + WebSocket"| backend
+  vite <-->|"POST /api/token/ + WSS WS_PATH"| backend
+```
+
+Python app 的网页把文本发到本机 [`src/chatapp/chatapp/main.py`](src/chatapp/chatapp/main.py) 中 FastAPI 的 `/api/send`，由 `VoiceInteractionApp.submit_web_text()` 交给同一进程里的 Python 聊天引擎。应用把引擎的标准输出镜像到 `/api/events`，浏览器通过 SSE 实时显示聊天日志。Python 引擎中的 [`BackendClient`](src/chat/backend.py) 自己登录后端并建立聊天 WebSocket，不经过 Vite。
+
+The Python app page posts text to `/api/send` on the local FastAPI server in [`src/chatapp/chatapp/main.py`](src/chatapp/chatapp/main.py); `VoiceInteractionApp.submit_web_text()` passes it to the Python chat engine in the same process. The app mirrors the engine's standard output to `/api/events`, which the browser follows over SSE to show the live log. The engine's [`BackendClient`](src/chat/backend.py) logs in and opens its chat WebSocket directly; it does not go through Vite.
+
+Vite JS app 的浏览器只连接本机的 `/chat-ws`。[`src/chatjsapp/vite.config.mjs`](src/chatjsapp/vite.config.mjs) 在服务端读取 `src/chat/.env`，向 `BASE_HTTP_URL` 的 `/api/token/` 登录，再连接 `WS_PATH` 指定的 `ws/chat/` WebSocket，并附带 `SOURCE` 和 `CHAT_TYPE`。浏览器发送文本 `transcription` 和活动对话中的 PCM `audio_data`；Vite 将后端的文字、音频块和状态事件转回浏览器。用户名、密码和 JWT 都留在 Vite 服务端，不打包进网页。
+
+The Vite JS app's browser connects only to the local `/chat-ws` endpoint. [`src/chatjsapp/vite.config.mjs`](src/chatjsapp/vite.config.mjs) reads `src/chat/.env` on the server, logs in at `/api/token/` on `BASE_HTTP_URL`, then opens the WebSocket at `WS_PATH` (default `ws/chat/`) with `SOURCE` and `CHAT_TYPE`. The browser sends text as `transcription` and PCM `audio_data` during an active voice conversation; Vite relays backend text, audio chunks, and status events back to the browser. The username, password, and JWT stay on the Vite server and are not bundled into the page.
+
+机器人连接与聊天后端连接是分开的：Vite JS app 的实体机器人选择由 Host Shell/Hugging Face 提供；本地 Simulator 则通过 Vite 的 `/api/local-simulator` 和 `/webrtc` 代理连接本机 Reachy daemon。`src/chatjsapp/.env.local` 中的 Hugging Face token（如使用）用于机器人选择，`src/chat/.env` 中的用户名和密码用于聊天后端登录，两者用途不同。静态 Hugging Face Space 构建不包含 Vite 服务端代理；部署静态页面时，还需在安全的服务端提供聊天代理，本地 Simulator 代理也不会随静态文件部署。
+
+Robot access and chat-backend access are separate connections. The Vite JS app uses Host Shell/Hugging Face to select a physical robot; a local Simulator is reached through Vite's `/api/local-simulator` and `/webrtc` proxies to the local Reachy daemon. A Hugging Face token in `src/chatjsapp/.env.local` (if used) is for robot selection, while the username and password in `src/chat/.env` are for chat-backend login. A static Hugging Face Space build does not include the Vite server-side proxy; hosting the static page also requires a secure server-side chat proxy, and the local Simulator proxy is not part of the static files.
+
 For deployment patterns covering browser based JS Spaces and on-robot Python apps, see the bilingual [Reachy Mini Web App deployment guide](docs/reachy-mini-deploy.md).
 
 WebSocket 对话协议的权威副本仍是 `docs/CLIENT_PROTOCOL.md`；协议有变化时，需要从 `v2_benchmarking` 的 `adnan_activity_refactor` 分支同步。QT 客户端上游交互参考为 `Reference/QT-Robot-Dementia-Speech-System-Client-V3` 的 `new_ws_connection` 分支。
