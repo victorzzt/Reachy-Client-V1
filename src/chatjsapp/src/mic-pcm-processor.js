@@ -1,3 +1,7 @@
+/**
+ * Converts Web Audio microphone input to transferable mono PCM chunks at 16 kHz.
+ * 将 Web Audio 麦克风输入转换为可转移的 16 kHz 单声道 PCM 数据块。
+ */
 class ReachyMicPcmProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
@@ -10,6 +14,9 @@ class ReachyMicPcmProcessor extends AudioWorkletProcessor {
     this.step = sampleRate / 16000;
   }
 
+  /** Mixes input channels, resamples audio, emits PCM chunks, and outputs silence locally.
+   * 混合输入声道、重采样并输出 PCM 数据块，同时在本机监听端输出静音。
+   */
   process(inputs, outputs) {
     const channels = inputs[0];
     if (channels && channels.length > 0) {
@@ -27,6 +34,9 @@ class ReachyMicPcmProcessor extends AudioWorkletProcessor {
     return true;
   }
 
+  /** Linearly resamples one input sample onto the 16 kHz output timeline.
+   * 将一个输入采样点线性重采样到 16 kHz 输出时间轴。
+   */
   resampleSample(sample) {
     if (this.previousSample === null) {
       this.writeSample(sample);
@@ -44,6 +54,9 @@ class ReachyMicPcmProcessor extends AudioWorkletProcessor {
     this.sourceFrame += 1;
   }
 
+  /** Clamps a sample, converts it to signed 16-bit PCM, and posts complete chunks.
+   * 限制采样幅度、转换为有符号 16 位 PCM，并发送已填满的数据块。
+   */
   writeSample(sample) {
     const clipped = Math.max(-1, Math.min(1, sample));
     this.chunk[this.chunkOffset] = clipped < 0

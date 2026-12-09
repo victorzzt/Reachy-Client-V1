@@ -1,3 +1,7 @@
+/**
+ * Recognizes wake-word-prefixed rest commands locally, including English and Chinese phrases.
+ * 在本地识别以唤醒词开头的休息指令，支持英文和中文表达。
+ */
 const CLEANUP = /[^a-z0-9'\u3400-\u9fff]+/g;
 const WORD = /[a-z0-9]+(?:'[a-z]+)?/g;
 const LATIN_WAKEWORDS = ['reachy', 'reechy', 'reachi', 'reachie', 'richie', 'ritchie'];
@@ -27,6 +31,10 @@ const CHINESE_NEGATION_ENDINGS = [
 ];
 const CHINESE_AFFIRMATIVE_QUESTIONS = ['要不要', '是不是该', '该不该', '为什么不', '为何不'];
 
+/**
+ * Normalizes punctuation, spacing, and letter case before matching an intent.
+ * 在意图匹配前统一标点、空格和字母大小写。
+ */
 function normalize(text: string): string {
   return text.normalize('NFKC').toLocaleLowerCase().replace(CLEANUP, ' ').trim();
 }
@@ -48,6 +56,10 @@ function editSimilarity(left: string, right: string): number {
   return 1 - previous[right.length] / Math.max(left.length, right.length, 1);
 }
 
+/**
+ * Locates the first recognized English or Chinese wake-word alias.
+ * 定位最先出现的英文或中文唤醒词别名。
+ */
 function wakeWordEnd(text: string): number | null {
   const positions: number[] = [];
   for (const match of text.matchAll(WORD)) {
@@ -63,6 +75,10 @@ function wakeWordEnd(text: string): number | null {
   return positions.length ? Math.min(...positions) : null;
 }
 
+/**
+ * Avoids treating negated requests as commands to rest.
+ * 避免把带有否定语气的内容误判为休息指令。
+ */
 function isNegated(text: string, cueStart: number): boolean {
   const prefix = text.slice(0, cueStart);
   const previousWords = [...prefix.matchAll(WORD)].slice(-5).map((match) => match[0]);
@@ -73,7 +89,12 @@ function isNegated(text: string, cueStart: number): boolean {
   return CHINESE_NEGATION_ENDINGS.some((ending) => chinesePrefix.endsWith(ending));
 }
 
-/** Mirrors the local, wake-word-prefixed rest command rules in src/chat/intent.py. */
+/**
+ * Mirrors src/chat/intent.py for wake-word-prefixed rest commands and ignores negated cues.
+ * 与 src/chat/intent.py 保持一致，只识别唤醒词后的休息指令，并忽略否定语境。
+ * @param transcript Speech transcription to classify. / 待分类的语音转写文本。
+ * @returns Whether the text requests rest or sleep. / 文本是否包含休息或睡眠请求。
+ */
 export function isSleepCommand(transcript: string): boolean {
   const text = normalize(transcript);
   const end = wakeWordEnd(text);

@@ -1,3 +1,7 @@
+/**
+ * Runs the local openWakeWord ONNX pipeline off the UI thread and reports wake detections.
+ * 在独立于界面的 worker 中运行本地 openWakeWord ONNX 流程，并上报唤醒结果。
+ */
 import * as ort from 'onnxruntime-web/wasm';
 import melModelUrl from '../../chat/models/openwakeword/melspectrogram.onnx?url';
 import embeddingModelUrl from '../../chat/models/openwakeword/embedding_model.onnx?url';
@@ -41,6 +45,10 @@ function post(message: WorkerResponse): void {
   self.postMessage(message);
 }
 
+/**
+ * Clears rolling audio/features and resets the consecutive-hit detector.
+ * 清空滚动音频与特征缓存，并重置连续命中检测器。
+ */
 function resetPipeline(): void {
   rawHistory = new Float32Array(SAMPLE_HISTORY);
   pendingSamples = new Int16Array(0);
@@ -56,6 +64,10 @@ function appendFloatHistory(target: number[], values: ArrayLike<number>, limit: 
   return next.length > limit ? next.slice(next.length - limit) : next;
 }
 
+/**
+ * Converts one 16 kHz PCM frame into mel features, embeddings, and a wake-word score.
+ * 将一帧 16 kHz PCM 依次转换为 mel 特征、embedding 和唤醒词分数。
+ */
 async function processFrame(frame: Int16Array): Promise<void> {
   if (!melSession || !embeddingSession || !wakewordSession || detected) return;
   const melInput = new Float32Array(SAMPLE_HISTORY + FRAME_SAMPLES);
@@ -96,6 +108,10 @@ async function processFrame(frame: Int16Array): Promise<void> {
   }
 }
 
+/**
+ * Configures ONNX Runtime, verifies the bundled model hashes, and loads all three models.
+ * 配置 ONNX Runtime、校验三个模型的哈希值，并加载模型。
+ */
 async function initialize(): Promise<void> {
   ort.env.wasm.wasmPaths = { wasm: wasmUrl };
   ort.env.wasm.numThreads = 1;
@@ -119,6 +135,10 @@ async function initialize(): Promise<void> {
   post({ type: 'ready' });
 }
 
+/**
+ * Serializes frame inference and reset requests to preserve model-state order.
+ * 按顺序处理推理帧与重置请求，确保模型状态不会乱序。
+ */
 self.onmessage = (event: MessageEvent<WorkerRequest>) => {
   const request = event.data;
   if (request.type === 'reset') {

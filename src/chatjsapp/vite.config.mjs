@@ -1,3 +1,7 @@
+/**
+ * Configures local simulator discovery, GStreamer WebRTC forwarding, and the authenticated chat proxy.
+ * 配置本地模拟器发现、GStreamer WebRTC 转发和带认证的聊天代理。
+ */
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
@@ -7,6 +11,10 @@ import WebSocket, { WebSocketServer } from 'ws';
 const appDir = fileURLToPath(new URL('.', import.meta.url));
 const chatEnvDir = resolve(appDir, '../chat');
 
+/**
+ * Loads chat credentials/settings from src/chat/.env without an inherited OS USERNAME taking precedence.
+ * 从 src/chat/.env 读取聊天凭据和设置，避免系统继承的 USERNAME 覆盖配置。
+ */
 function loadChatEnv(mode) {
   // The host OS or dev shell may set USERNAME and shadow the Cognibot username
   // in src/chat/.env because Vite gives existing process variables priority.
@@ -39,6 +47,10 @@ function sendJson(socket, payload) {
   if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
 }
 
+/**
+ * Accepts only same-origin requests served from a localhost hostname.
+ * 只接受来自 localhost 主机名的同源请求。
+ */
 function isLocalOrigin(req) {
   try {
     const origin = new URL(req.headers.origin ?? '');
@@ -49,6 +61,10 @@ function isLocalOrigin(req) {
   }
 }
 
+/**
+ * Creates the same-origin /chat-ws endpoint and rejects WebSocket upgrades from other origins.
+ * 创建同源 /chat-ws 接口，并拒绝其他来源发起的 WebSocket 升级请求。
+ */
 function chatWebSocketProxy(env) {
   return {
     name: 'reachy-chat-local-backend-proxy',
@@ -78,6 +94,107 @@ function chatWebSocketProxy(env) {
   };
 }
 
+/**
+ * Exposes localhost-only simulator status, wake, and sleep routes through the Vite server.
+ * 通过 Vite 服务提供仅供本机使用的模拟器状态、唤醒和休眠接口。
+ */
+function localSimulatorApi() {
+  const daemonUrl = 'http://127.0.0.1:8000';
+  const sendJson = (res, statusCode, payload) => {
+    res.statusCode = statusCode;
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.end(JSON.stringify(payload));
+  };
+  const readDaemonStatus = async () => {
+    const response = await fetch(`${daemonUrl}/api/daemon/status`, { signal: AbortSignal.timeout(1800) });
+    if (!response.ok) throw new Error(`Reachy daemon returned HTTP ${response.status}.`);
+    return response.json();
+  };
+
+  return {
+    name: 'reachy-chat-local-simulator-discovery',
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const pathname = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`).pathname;
+        if (pathname !== '/api/local-simulator' && !pathname.startsWith('/api/local-simulator/')) {
+          next();
+          return;
+        }
+        if (req.headers.origin && !isLocalOrigin(req)) {
+          sendJson(res, 403, { error: 'Local simulator access is restricted to this app.' });
+          return;
+        }
+
+        void (async () => {
+          if (pathname === '/api/local-simulator' && req.method === 'GET') {
+            try {
+              const status = await readDaemonStatus();
+              const isSimulation = status?.simulation_enabled === true || status?.mockup_sim_enabled === true;
+              const isRunning = status?.state === 'running';
+              sendJson(res, 200, {
+                available: isSimulation && isRunning,
+                name: typeof status?.robot_name === 'string' ? status.robot_name : 'Reachy Mini Simulator',
+                version: typeof status?.version === 'string' ? status.version : null,
+                mediaEnabled: status?.no_media !== true,
+              });
+            } catch {
+              sendJson(res, 200, { available: false });
+            }
+            return;
+          }
+
+          if (req.method !== 'POST' || !req.headers.origin || !isLocalOrigin(req)) {
+            sendJson(res, 405, { error: 'Unsupported local simulator request.' });
+            return;
+          }
+          const action = pathname.slice('/api/local-simulator/'.length);
+          if (action !== 'wake' && action !== 'sleep') {
+            sendJson(res, 404, { error: 'Unknown local simulator action.' });
+            return;
+          }
+          try {
+            const status = await readDaemonStatus();
+            if (status?.state !== 'running'
+              || (status?.simulation_enabled !== true && status?.mockup_sim_enabled !== true)) {
+              sendJson(res, 409, { error: 'The local Reachy simulator is no longer running.' });
+              return;
+            }
+            if (action === 'wake') {
+              const enabled = await fetch(`${daemonUrl}/api/motors/set_mode/enabled`, {
+                method: 'POST',
+                signal: AbortSignal.timeout(5000),
+              });
+              if (!enabled.ok) throw new Error(`Could not enable motors (HTTP ${enabled.status}).`);
+            }
+            const move = await fetch(`${daemonUrl}/api/move/play/${action === 'wake' ? 'wake_up' : 'goto_sleep'}`, {
+              method: 'POST',
+              signal: AbortSignal.timeout(5000),
+            });
+            if (!move.ok) throw new Error(`Could not start the ${action} motion (HTTP ${move.status}).`);
+            if (action === 'sleep') {
+              const disabled = await fetch(`${daemonUrl}/api/motors/set_mode/disabled`, {
+                method: 'POST',
+                signal: AbortSignal.timeout(5000),
+              });
+              if (!disabled.ok) throw new Error(`Could not disable motors (HTTP ${disabled.status}).`);
+            }
+            sendJson(res, 200, { ok: true });
+          } catch (error) {
+            sendJson(res, 502, { error: error instanceof Error ? error.message : 'Could not reach the local simulator.' });
+          }
+        })();
+      });
+    },
+  };
+}
+
+/**
+ * Authenticates server-side, applies chat setup commands, then forwards validated text/audio events.
+ * 在服务端完成认证和聊天初始化，再转发校验通过的文本/音频事件。
+ * @param client WebSocket connected to the local browser app. / 与本地浏览器应用连接的 WebSocket。
+ * @param env Backend credentials and chat configuration. / 后端凭据与聊天配置。
+ */
 async function connectChatBackend(client, env) {
   let upstream;
   let closed = false;
@@ -256,6 +373,10 @@ async function connectChatBackend(client, env) {
   }
 }
 
+/**
+ * Builds the Vite configuration, environment constants, plugins, and local WebRTC proxy.
+ * 生成 Vite 配置、环境常量、插件以及本地 WebRTC 代理。
+ */
 export default ({ mode }) => {
   const backendEnv = loadChatEnv(mode);
   return {
@@ -265,7 +386,14 @@ export default ({ mode }) => {
       __CHAT_WAKEWORD_THRESHOLD__: JSON.stringify(wakewordThreshold(backendEnv.WAKEWORD_THRESHOLD)),
       __CHAT_WAKEWORD_REQUIRED_HITS__: JSON.stringify(requiredWakewordHits(backendEnv.WAKEWORD_REQUIRED_HITS)),
     },
-    plugins: [chatWebSocketProxy(backendEnv)],
-    server: { host: '127.0.0.1', port: 5173, strictPort: true },
+    plugins: [localSimulatorApi(), chatWebSocketProxy(backendEnv)],
+    server: {
+      host: '127.0.0.1',
+      port: 5173,
+      strictPort: true,
+      proxy: {
+        '/webrtc': { target: 'ws://127.0.0.1:8443', ws: true },
+      },
+    },
   };
 };

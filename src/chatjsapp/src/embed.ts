@@ -1,6 +1,11 @@
+/**
+ * Owns the chat UI lifecycle, robot wake/rest flow, backend events, and robot/simulator audio routing.
+ * 集中管理聊天界面生命周期、机器人唤醒/休眠流程、后端事件及实体机器人/模拟器音频路由。
+ */
 import { connectToHost } from '@pollen-robotics/reachy-mini-sdk/host/embed';
 import micProcessorUrl from './mic-pcm-processor.js?url&no-inline';
 import { isSleepCommand } from './local-intent';
+import { connectLocalSimulatorMedia, type LocalSimulatorMediaConnection } from './local-simulator-media';
 import './style.css';
 
 declare const __CHAT_CONVERSATION_TIMEOUT_SECONDS__: number;
@@ -41,6 +46,9 @@ let backendSocket: WebSocket | null = null;
 let backendConnected = false;
 let backendErrorMessage: string | null = null;
 let hostHandle: HostHandle | null = null;
+let localSimulatorConnected = false;
+let localSimulatorMediaAvailable = false;
+let localSimulatorMedia: LocalSimulatorMediaConnection | null = null;
 let hostReady = false;
 let interactionState: InteractionState = 'standby';
 let wakeWorker: Worker | null = null;
@@ -85,6 +93,10 @@ function requireRoot(): HTMLDivElement {
   return root;
 }
 
+/**
+ * Builds the chat interface and binds its form, log, retry, and audio controls.
+ * 构建聊天界面，并绑定表单、日志、重连和音频控件。
+ */
 function renderShell(): void {
   requireRoot().innerHTML = `
     <main class="app-shell">
@@ -166,6 +178,10 @@ function renderShell(): void {
   });
 }
 
+/**
+ * Synchronizes connection state with the UI and gates message/audio controls.
+ * 同步连接状态到界面，并按连接情况启用或禁用消息与音频控件。
+ */
 function setConnectionState(state: 'connecting' | 'connected' | 'backend-error' | 'robot-error' | 'left', detail?: string): void {
   const dot = document.querySelector<HTMLElement>('#status-dot');
   const title = document.querySelector<HTMLElement>('#connection-title');
@@ -179,7 +195,7 @@ function setConnectionState(state: 'connecting' | 'connected' | 'backend-error' 
   dot.className = `status-dot ${state}`;
   const labels: Record<typeof state, string> = {
     connecting: 'Connecting to Reachy Mini…',
-    connected: 'Reachy connected',
+    connected: localSimulatorConnected ? 'Local simulator connected' : 'Reachy connected',
     'backend-error': 'Chat backend unavailable',
     'robot-error': 'Robot connection failed',
     left: 'Robot session ended',
@@ -197,13 +213,26 @@ function setConnectionState(state: 'connecting' | 'connected' | 'backend-error' 
           : 'Check src/chat/.env, then reconnect the chat backend.'
   );
   if (retry) retry.hidden = state !== 'backend-error';
-  if (audioButton) audioButton.hidden = !hostReady || state === 'robot-error' || state === 'left';
+  if (audioButton) audioButton.hidden = !hostReady
+    || (localSimulatorConnected && !localSimulatorMediaAvailable)
+    || state === 'robot-error' || state === 'left';
   const canUseApp = hostReady && state !== 'robot-error' && state !== 'left';
   input.disabled = !canUseApp;
   send.disabled = !canUseApp;
 }
 
 function interactionDescription(): string {
+  if (localSimulatorConnected) {
+    if (interactionState === 'waking') return 'Waking the local simulator and connecting to the chat backend…';
+    if (interactionState === 'active') return robotAudioEnabled
+      ? 'Voice conversation active with the local simulator.'
+      : 'Text conversation active. Simulator audio is turned off.';
+    if (interactionState === 'resting') return 'The local simulator is returning to sleep…';
+    if (!localSimulatorMediaAvailable) return 'Local simulator ready. Type a message to wake it; daemon media is disabled.';
+    return robotAudioEnabled
+      ? 'Standby. Say “Reachy” to wake the local simulator; audio stays in your browser.'
+      : 'Standby. Enable simulator audio for wake-word voice chat, or type a message.';
+  }
   if (interactionState === 'waking') return 'Waking Reachy and connecting to the chat backend…';
   if (interactionState === 'active') return 'Conversation active. Speak or type a message.';
   if (interactionState === 'resting') return 'Reachy is returning to sleep…';
@@ -214,7 +243,8 @@ function interactionDescription(): string {
 
 function setInteractionState(state: InteractionState): void {
   interactionState = state;
-  if (hostReady && document.querySelector<HTMLElement>('#connection-title')?.textContent === 'Reachy connected') {
+  const title = document.querySelector<HTMLElement>('#connection-title')?.textContent;
+  if (hostReady && (title === 'Reachy connected' || title === 'Local simulator connected')) {
     const detail = document.querySelector<HTMLElement>('#connection-detail');
     if (detail) detail.textContent = interactionDescription();
   }
@@ -228,8 +258,10 @@ function setAudioStatus(message: string, isError = false): void {
     status.classList.toggle('error', isError);
   }
   if (button) {
-    button.disabled = message === 'Starting robot audio…' || message === 'Stopping robot audio…';
-    button.textContent = robotAudioEnabled ? 'Disable robot audio' : 'Enable robot mic & voice';
+    button.disabled = message.startsWith('Starting ') || message.startsWith('Stopping ');
+    button.textContent = robotAudioEnabled
+      ? (localSimulatorConnected ? 'Disable simulator audio' : 'Disable robot audio')
+      : (localSimulatorConnected ? 'Enable simulator mic & speaker' : 'Enable robot mic & voice');
   }
 }
 
@@ -278,7 +310,7 @@ function clearLog(): void {
   const empty = document.createElement('div');
   empty.className = 'empty-state';
   empty.id = 'empty-state';
-  empty.innerHTML = '<span class="empty-icon" aria-hidden="true">✦</span><strong>Your conversation will appear here</strong><span>Enable Reachy audio for local wake-word detection, or type a message.</span>';
+  empty.innerHTML = `<span class="empty-icon" aria-hidden="true">✦</span><strong>Your conversation will appear here</strong><span>${localSimulatorConnected ? 'Type a message to wake the local simulator and start chatting.' : 'Enable Reachy audio for local wake-word detection, or type a message.'}</span>`;
   log.append(empty);
   const countLabel = document.querySelector<HTMLElement>('#log-count');
   if (countLabel) countLabel.textContent = '0 messages';
@@ -296,6 +328,10 @@ function sendTtsPlayback(responseId: number, state: 'started' | 'finished' | 'in
   backendSocket.send(JSON.stringify({ type: 'tts_playback', data: { responseId, state } }));
 }
 
+/**
+ * Updates the mic meter and routes audio to wake-word pre-roll or the active backend session.
+ * 更新麦克风电平，并将音频送入唤醒词预缓存或活动中的后端会话。
+ */
 function sendRobotMicFrame(buffer: ArrayBuffer): void {
   const pcm = new Int16Array(buffer);
   let sumSquares = 0;
@@ -377,6 +413,10 @@ function setMicDetail(message: string): void {
   if (detail) detail.textContent = message;
 }
 
+/**
+ * Starts the local ONNX wake-word worker once and connects its status events.
+ * 按需启动本地 ONNX 唤醒词 worker，并接收其状态事件。
+ */
 function ensureWakeWorker(): Promise<void> {
   if (wakeWorkerReady) return wakeWorkerReady;
   const worker = new Worker(new URL('./wakeword-worker.ts', import.meta.url), { type: 'module' });
@@ -423,6 +463,14 @@ function sendUserMessage(text: string): void {
 }
 
 async function putReachyToSleep(reachy: ReachyClient | null, context: string): Promise<void> {
+  if (localSimulatorConnected) {
+    try {
+      await localSimulatorAction('sleep');
+    } catch (error) {
+      appendLog(`[robot] ${context}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return;
+  }
   if (!reachy) return;
   try {
     if (reachy.isAwake()) await reachy.gotoSleep();
@@ -436,6 +484,12 @@ async function putReachyToSleep(reachy: ReachyClient | null, context: string): P
   }
 }
 
+/**
+ * Handles a typed message or wake event, wakes the target, connects the backend, then flushes queued input.
+ * 处理文本消息或唤醒事件，唤醒目标并连接后端，随后发送排队的输入。
+ * @param text Optional text submitted from the chat box. / 聊天输入框提交的可选文本。
+ * @param fromWakeWord Whether local wake-word detection started this session. / 是否由本地唤醒词检测触发。
+ */
 async function startConversation(text?: string, fromWakeWord = false): Promise<void> {
   if (interactionState === 'resting' && restPromise) await restPromise;
   if (text && isSleepCommand(text)) {
@@ -452,7 +506,7 @@ async function startConversation(text?: string, fromWakeWord = false): Promise<v
     return;
   }
   const reachy = hostHandle?.reachy;
-  if (!reachy) return;
+  if (!reachy && !localSimulatorConnected) return;
 
   if (text) pendingTypedMessages.push(text);
   const generation = ++conversationGeneration;
@@ -473,7 +527,10 @@ async function startConversation(text?: string, fromWakeWord = false): Promise<v
     const backendReady = backendConnected && backendSocket?.readyState === WebSocket.OPEN
       ? Promise.resolve()
       : connectBackend();
-    await Promise.all([reachy.wakeUp(), backendReady]);
+    const wakeRobot = localSimulatorConnected
+      ? localSimulatorAction('wake')
+      : reachy!.wakeUp();
+    await Promise.all([wakeRobot, backendReady]);
     if (generation !== conversationGeneration || interactionState !== 'waking') return;
 
     setConnectionState('connected');
@@ -520,11 +577,17 @@ function startInactivityTimer(): void {
   clearInactivityTimer();
   inactivityTimer = window.setInterval(() => {
     if (interactionState === 'active' && performance.now() - lastUserSpeechAt >= CONVERSATION_TIMEOUT_MS) {
-      void requestRest('No speech for five minutes. Reachy is returning to standby.');
+      void requestRest(localSimulatorConnected
+        ? 'No conversation activity. The simulator is returning to standby.'
+        : 'No speech for five minutes. Reachy is returning to standby.');
     }
   }, 1000);
 }
 
+/**
+ * Ends the backend conversation, cancels playback, and returns the robot or simulator to sleep.
+ * 结束后端对话、取消语音播放，并让实体机器人或模拟器进入休眠。
+ */
 async function requestRest(reason: string): Promise<void> {
   if (restPromise) return restPromise;
   if (interactionState === 'standby') {
@@ -571,6 +634,10 @@ async function requestRest(reason: string): Promise<void> {
   return restPromise;
 }
 
+/**
+ * Adds recognized speech to the log and turns wake-word-prefixed rest requests into a rest transition.
+ * 将识别出的语音写入日志，并把唤醒词后的休息指令转换为休眠流程。
+ */
 function handleUserTranscript(text: string): void {
   recordUserText(text);
   const normalized = text.normalize('NFKC').trim().toLocaleLowerCase();
@@ -588,11 +655,18 @@ function resetMicMeter(message: string): void {
   lastMicMeterUpdate = 0;
 }
 
+/**
+ * Reads the active WebRTC receiver statistics for the microphone level and packet diagnostics.
+ * 读取当前 WebRTC 接收器统计信息，用于显示麦克风电平和数据包诊断。
+ */
 async function refreshMicDiagnostics(): Promise<void> {
   const track = activeRobotMicTrack;
   if (!track) return;
   const trackState = track.muted ? 'muted' : track.enabled ? track.readyState : 'disabled';
-  const receiver = hostHandle?.reachy.peerConnection?.getReceivers().find((item) => item.track === track);
+  const peerConnection = localSimulatorConnected
+    ? localSimulatorMedia?.session.rtcPeerConnection
+    : hostHandle?.reachy.peerConnection;
+  const receiver = peerConnection?.getReceivers().find((item) => item.track === track);
   if (!receiver) {
     setMicDetail(`WebRTC ${trackState} · receiver unavailable`);
     return;
@@ -621,6 +695,10 @@ async function refreshMicDiagnostics(): Promise<void> {
   }
 }
 
+/**
+ * Connects a robot/simulator mic track to PCM processing without opening the computer's browser mic.
+ * 将机器人或模拟器麦克风轨接入 PCM 处理链，不直接打开电脑的浏览器麦克风。
+ */
 function bindRobotMicTrack(track: MediaStreamTrack | null): void {
   if (track?.readyState === 'ended') track = null;
   if (track === activeRobotMicTrack) return;
@@ -697,6 +775,10 @@ function updatePlaybackCursor(): void {
   nextAudioStartTime = Math.max(audioContext.currentTime + 0.02, ...activeEndTimes);
 }
 
+/**
+ * Decodes a backend Base64 signed-16-bit PCM chunk into a Web Audio buffer.
+ * 将后端 Base64 编码的有符号 16 位 PCM 数据块解码为 Web Audio 缓冲区。
+ */
 function decodeAudioChunk(chunk: AudioChunk): AudioBuffer | null {
   if (!audioContext || chunk.bitsPerSample !== undefined && chunk.bitsPerSample !== 16) return null;
   const channels = chunk.channels ?? 1;
@@ -723,6 +805,10 @@ function decodeAudioChunk(chunk: AudioChunk): AudioBuffer | null {
   return output;
 }
 
+/**
+ * Queues a speech chunk in order and routes it to the selected robot/simulator output track.
+ * 按顺序排队语音数据块，并将其路由到所选机器人或模拟器的输出音轨。
+ */
 function playAudioChunk(chunk: AudioChunk): void {
   if (cancelledResponseIds.has(chunk.responseId)) return;
   if (!robotAudioEnabled || !audioContext || !speakerDestination || audioContext.state !== 'running') {
@@ -804,9 +890,17 @@ function cancelAudio(value: unknown): void {
   updatePlaybackCursor();
 }
 
+/**
+ * Enables the physical robot's mic and outgoing speech track through the Reachy SDK.
+ * 通过 Reachy SDK 启用实体机器人的麦克风和语音输出音轨。
+ */
 async function enableRobotAudio(): Promise<void> {
   if (robotAudioEnabled) {
     await stopRobotAudio();
+    return;
+  }
+  if (localSimulatorConnected) {
+    await enableLocalSimulatorAudio();
     return;
   }
   const handle = hostHandle;
@@ -869,8 +963,61 @@ async function enableRobotAudio(): Promise<void> {
   }
 }
 
+/**
+ * Starts local wake-word processing and opens the simulator's bidirectional GStreamer WebRTC audio.
+ * 启动本地唤醒词处理，并打开模拟器的双向 GStreamer WebRTC 音频。
+ */
+async function enableLocalSimulatorAudio(): Promise<void> {
+  setAudioStatus('Starting simulator audio…');
+  let context: AudioContext | null = null;
+  try {
+    await ensureWakeWorker();
+    context = new AudioContext();
+    audioContext = context;
+    await context.resume();
+    await context.audioWorklet.addModule(micProcessorUrl);
+    if (audioContext !== context) return;
+
+    micMutedSink = context.createGain();
+    micMutedSink.gain.value = 0;
+    micMutedSink.connect(context.destination);
+    speakerDestination = context.createMediaStreamDestination();
+    resetMicMeter('Waiting for simulator microphone');
+    setMicDetail('Local simulator WebRTC audio track waiting');
+
+    const outgoingTrack = speakerDestination.stream.getAudioTracks()[0];
+    if (!outgoingTrack) throw new Error('Could not create the simulator speaker audio track.');
+    const media = await connectLocalSimulatorMedia(outgoingTrack);
+    if (audioContext !== context) {
+      media.close();
+      return;
+    }
+
+    localSimulatorMedia = media;
+    robotAudioEnabled = true;
+    bindRobotMicTrack(media.audioTrack);
+    setConnectionState(backendErrorMessage ? 'backend-error' : 'connected', backendErrorMessage ?? undefined);
+    setAudioStatus('Simulator mic & speaker enabled · local wake word ready');
+    micStatsTimer = window.setInterval(() => { void refreshMicDiagnostics(); }, 1000);
+
+    const queued = pendingAudioChunks;
+    pendingAudioChunks = [];
+    for (const chunk of queued) playAudioChunk(chunk);
+  } catch (error) {
+    if (context && audioContext !== context) return;
+    await stopRobotAudio();
+    const message = error instanceof Error ? error.message : String(error);
+    setAudioStatus(`Could not enable simulator audio: ${message}`, true);
+    appendLog(`[audio] ${message}`);
+  }
+}
+
+/**
+ * Stops mic processing and playback, closes simulator media, and releases Web Audio resources.
+ * 停止麦克风处理和播放、关闭模拟器媒体会话，并释放 Web Audio 资源。
+ */
 async function stopRobotAudio(): Promise<void> {
-  setAudioStatus('Stopping robot audio…');
+  setAudioStatus(localSimulatorConnected ? 'Stopping simulator audio…' : 'Stopping robot audio…');
   robotAudioEnabled = false;
   queuedStandbyFrames = [];
   if (interactionState === 'waking') queuedWakeFrames = [];
@@ -880,8 +1027,10 @@ async function stopRobotAudio(): Promise<void> {
   audioSessionEvents?.abort();
   audioSessionEvents = null;
   bindRobotMicTrack(null);
-  resetMicMeter('Mic input waiting');
-  setMicDetail('WebRTC input waiting');
+  localSimulatorMedia?.close();
+  localSimulatorMedia = null;
+  resetMicMeter(localSimulatorConnected ? 'Simulator mic input waiting' : 'Mic input waiting');
+  setMicDetail(localSimulatorConnected ? 'Local simulator WebRTC input waiting' : 'WebRTC input waiting');
   for (const [responseId, state] of playbackStates) {
     state.cancelled = true;
     for (const source of state.sources) {
@@ -901,12 +1050,16 @@ async function stopRobotAudio(): Promise<void> {
   speakerDestination = null;
   try { await hostHandle?.reachy.setOutgoingAudioTrack(null); } catch { /* Session may already be closing. */ }
   if (context && context.state !== 'closed') await context.close();
-  setAudioStatus('Robot audio off');
+  setAudioStatus(localSimulatorConnected ? 'Simulator audio off' : 'Robot audio off');
   if (!hostReady) setConnectionState('robot-error');
   else if (backendErrorMessage) setConnectionState('backend-error', backendErrorMessage);
   else setConnectionState('connected');
 }
 
+/**
+ * Dispatches backend status, transcript, response, audio, and conversation lifecycle events.
+ * 分发后端状态、转写、回复、音频及对话生命周期事件。
+ */
 function handleBackendMessage(payload: ChatPayload): void {
   const { type, data } = payload;
   if (type === 'proxy_status' && data === 'connected') {
@@ -957,6 +1110,10 @@ function handleBackendMessage(payload: ChatPayload): void {
   }
 }
 
+/**
+ * Opens the local chat WebSocket proxy and resolves only after backend setup succeeds.
+ * 连接本地聊天 WebSocket 代理，并在后端初始化成功后才完成连接 Promise。
+ */
 function connectBackend(): Promise<void> {
   if (backendConnected && backendSocket?.readyState === WebSocket.OPEN) return Promise.resolve();
   if (backendConnectionPromise) return backendConnectionPromise;
@@ -1024,7 +1181,7 @@ function connectBackend(): Promise<void> {
     backendConnected = false;
     const error = new Error('The chat connection closed. You can reconnect.');
     backendErrorMessage = error.message;
-    if (hostHandle) setConnectionState('backend-error', error.message);
+    if (hostHandle || localSimulatorConnected) setConnectionState('backend-error', error.message);
     backendConnectionReject?.(error);
   });
   return connectionPromise;
@@ -1043,6 +1200,10 @@ function submitMessage(event: SubmitEvent): void {
   void startConversation(text);
 }
 
+/**
+ * Connects to a robot selected through Host Shell and initializes the embedded chat app.
+ * 连接通过 Host Shell 选择的机器人，并初始化嵌入式聊天应用。
+ */
 export async function bootEmbed(): Promise<void> {
   renderShell();
   setConnectionState('connecting');
@@ -1079,6 +1240,77 @@ export async function bootEmbed(): Promise<void> {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     setConnectionState('robot-error', `Robot connection did not start: ${message}`);
+    appendLog(`[robot] ${message}`);
+  }
+}
+
+/**
+ * Calls the same-origin Vite API to wake or sleep the local simulator.
+ * 通过同源 Vite API 唤醒或休眠本地模拟器。
+ */
+async function localSimulatorAction(action: 'wake' | 'sleep'): Promise<void> {
+  const response = await fetch(`/api/local-simulator/${action}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+  });
+  let result: { error?: string } = {};
+  try {
+    result = await response.json() as { error?: string };
+  } catch {
+    // Keep a useful fallback if the local route returned a non-JSON error.
+  }
+  if (!response.ok) throw new Error(result.error ?? `Local simulator ${action} failed (HTTP ${response.status}).`);
+}
+
+/**
+ * Verifies the local daemon, initializes simulator mode, and connects the chat backend.
+ * 验证本地 daemon、初始化模拟器模式并连接聊天后端。
+ */
+export async function bootLocalSimulator(): Promise<void> {
+  renderShell();
+  setConnectionState('connecting', 'Checking for a local Reachy Mini Simulator…');
+  try {
+    const response = await fetch('/api/local-simulator', { cache: 'no-store' });
+    const simulator = await response.json() as { available?: boolean; name?: string; mediaEnabled?: boolean };
+    if (!response.ok || !simulator.available) {
+      throw new Error('No running local Reachy Mini Simulator was found. Start the simulator and try again.');
+    }
+
+    localSimulatorConnected = true;
+    localSimulatorMediaAvailable = simulator.mediaEnabled === true;
+    const audioControl = document.querySelector<HTMLElement>('.audio-control');
+    if (audioControl) audioControl.hidden = false;
+    const subtitle = document.querySelector<HTMLElement>('.subtitle');
+    if (subtitle) subtitle.textContent = localSimulatorMediaAvailable
+      ? 'Enable simulator audio to speak, or type a message.'
+      : 'Type a message to wake the local simulator.';
+    const footer = document.querySelector<HTMLElement>('.app-footer');
+    if (footer) footer.textContent = localSimulatorMediaAvailable
+      ? 'Simulator audio streams over the local GStreamer WebRTC server. The browser receives the simulator microphone and sends assistant voice to its speaker.'
+      : 'Simulator daemon media is disabled. Restart it without --no-media to enable microphone and speaker streaming.';
+    const hint = document.querySelector<HTMLElement>('.form-hint');
+    if (hint) hint.textContent = 'A message wakes the simulator from standby · Enter to send · Shift + Enter for a new line';
+    const emptyMessage = document.querySelector<HTMLElement>('#empty-state span:last-child');
+    if (emptyMessage) emptyMessage.textContent = localSimulatorMediaAvailable
+      ? 'Enable simulator audio for wake-word voice chat, or type a message.'
+      : 'Type a message to wake the local simulator and start chatting.';
+    setAudioStatus(localSimulatorMediaAvailable ? 'Simulator audio off' : 'Simulator media disabled (--no-media)', !localSimulatorMediaAvailable);
+
+    setInteractionState('standby');
+    const simulatorName = simulator.name || 'Reachy Mini Simulator';
+    setConnectionState('connected', `${simulatorName} found on this computer.`);
+    appendLog(`[robot] Connected to local ${simulatorName}.`);
+    try {
+      await localSimulatorAction('sleep');
+    } catch (error) {
+      appendLog(`[robot] Simulator connected, but could not enter standby: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    hostReady = true;
+    setConnectionState('connected');
+    void connectBackend().catch(() => undefined);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    setConnectionState('robot-error', message);
     appendLog(`[robot] ${message}`);
   }
 }

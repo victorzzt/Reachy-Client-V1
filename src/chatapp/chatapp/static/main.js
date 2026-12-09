@@ -1,3 +1,7 @@
+/**
+ * Drives the Python chat page: renders conversation events, refreshes robot status, and sends text.
+ * 驱动 Python 聊天页面：渲染对话事件、更新机器人状态并发送文本。
+ */
 const $ = (selector) => document.querySelector(selector);
 const logWindow = $('#log-window');
 const emptyState = $('#empty-state');
@@ -6,6 +10,10 @@ const input = $('#message-input');
 const sendButton = $('.send-button');
 const seenEvents = new Set();
 
+/**
+ * Renders one user, assistant, or system entry and suppresses duplicate event IDs.
+ * 渲染一条用户、助手或系统日志，并按事件 ID 去重。
+ */
 function appendLog(text, id = null) {
   if (id !== null && seenEvents.has(id)) return;
   const trimmed = String(text ?? '').trim();
@@ -38,6 +46,10 @@ function appendLog(text, id = null) {
   logWindow.scrollTop = logWindow.scrollHeight;
 }
 
+/**
+ * Maps the backend status payload onto the robot label and connection indicators.
+ * 将后端状态映射到机器人名称、聊天状态和连接指示器。
+ */
 function applyStatus(status) {
   const indicator = $('#connection-status');
   const label = $('#connection-label');
@@ -80,6 +92,10 @@ async function loadHistory() {
   }
 }
 
+/**
+ * Loads stored history, then follows new log events through Server-Sent Events.
+ * 先载入历史记录，再通过 Server-Sent Events 接收新增日志。
+ */
 async function connectLogStream() {
   const cursor = await loadHistory();
   const stream = new EventSource(`./api/events?after=${cursor}`);
@@ -93,6 +109,10 @@ async function connectLogStream() {
   };
 }
 
+/**
+ * Posts the trimmed text to the Python chat API and restores the form after completion.
+ * 将去除首尾空白的文本提交给 Python 聊天 API，并在请求后恢复表单状态。
+ */
 async function sendMessage() {
   const text = input.value.trim();
   if (!text) return;
